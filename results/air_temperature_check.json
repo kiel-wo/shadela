@@ -1,0 +1,31 @@
+{
+  "station": "Van Nuys Airport",
+  "station_id": "72288623130",
+  "n_scenes": 23,
+  "n_scenes_dropped": 1,
+  "first": "2023-07-04",
+  "last": "2025-08-26",
+  "air_at_overpass_mean_c": 30.2,
+  "air_daytime_max_mean_c": 33.5,
+  "district": {
+    "n": 23,
+    "offset_mean_c": 18.4,
+    "offset_sd_c": 1.9,
+    "r_air_at_overpass": 0.9,
+    "r_air_daytime_max": 0.89
+  },
+  "model_area": {
+    "n": 23,
+    "offset_mean_c": 17.2,
+    "offset_sd_c": 2.0,
+    "r_air_at_overpass": 0.89,
+    "r_air_daytime_max": 0.88
+  },
+  "around_station": {
+    "n": 23,
+    "offset_mean_c": 20.2,
+    "offset_sd_c": 2.2,
+    "r_air_at_overpass": 0.87,
+    "r_air_daytime_max": 0.85
+  }
+}

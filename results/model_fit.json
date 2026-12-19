@@ -1,0 +1,17 @@
+{
+  "intercept": 47.37520307700053,
+  "coefficients": {
+    "veg_frac": -3.328586174735951,
+    "dark_roof_frac": -0.8976333691701092,
+    "dark_ground_frac": 2.6568318754126388,
+    "soil_frac": -1.686246269895003,
+    "roof_frac": 5.052192149678623,
+    "mean_height_m": -0.07966435348915593
+  },
+  "r2_train": 0.4054701279361608,
+  "r2_spatial_cv": 0.39984538816751203,
+  "mae_spatial_cv": 0.8785718547163374,
+  "n_blocks": 13098,
+  "cv_folds": 5,
+  "cv_tile_size_m": 1000
+}

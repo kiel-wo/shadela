@@ -1,0 +1,727 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace ShadeLA
+{
+    public enum Intervention { CoolRoof, Trees, CoolPavement, PocketPark }
+
+    // How the plan builder chooses blocks: most heat exposure, hottest surface or most residents
+    // today (ties broken by surface temperature, as the report's targeted plan).
+    // CoolingPotential: heat exposure the chosen measures can actually remove in the block, so a
+    // plan skips hot blocks that have nothing to treat (no roofs, asphalt or sand mapped).
+    public enum RankBy { HeatRisk, Temperature, Residents, CoolingPotential }
+
+    // Where the block materials and the cooling effects come from:
+    //   Sentinel2  the proof of concept: Sentinel-2 rules split by OSM footprints (dark / pale
+    //              roofs, dark ground, sand), published roof and pavement albedos.
+    //   Enmap      the hyperspectral upgrade: EnMAP fractions from the confirmed spectral library,
+    //              the heat model fitted on them, and albedos measured from the library spectra.
+    //              Footprints still say where roofs are; EnMAP says what they are made of.
+    public enum MaterialSource { Sentinel2, Enmap }
+
+    // Which white coating the cool-roof tool applies:
+    //   Standard         albedo 0.70, the cool-roof value every published figure uses.
+    //   HighPerformance  albedo 0.90, a sensitivity test for radiative-cooling paints. Only the
+    //                    extra sunlight reflected is modelled (same dTs per unit albedo), not their
+    //                    extra infrared emission; dust lowers any coating's albedo, so it
+    //                    is an "if it keeps 0.90" scenario, not a measured result.
+    public enum RoofCoating { Standard, HighPerformance }
+
+    // Which end of each cooling effect's evidence to use (app v1.4 ranges):
+    //   Central  the values every published figure uses
+    //   Weak     cool roofs and pavements at -4 K per unit albedo (bottom of the published -4 to
+    //            -8 K; Central is -8), trees and parks at the weak end of their spatial bootstrap
+    //   Strong   the strong end (for roofs and pavements the same as Central)
+    // A plan's range is its result with every effect Weak and with every effect Strong.
+    public enum EffectEnd { Central, Weak, Strong }
+
+    // C# port of analysis/src/shadela/interventions.py. Keep the two in sync.
+    // Pure arithmetic on precomputed coefficients from district.json: no model solving at runtime.
+    // All temperatures are land SURFACE temperature (Landsat LST), not air temperature.
+    public class InterventionModel
+    {
+        readonly DistrictData _d;
+        // Per intervention, per block: 0..1 of the intervention's full adoption in that block
+        // (all roofs coated / cap of dark ground planted / remaining dark ground coated /
+        // cap of bare sand greened).
+        readonly float[][] _share;
+
+        public event Action Changed;
+
+        // Undo: a copy of every share taken before each brush stroke and before Reset all.
+        const int MaxUndo = 50;
+        readonly List<float[][]> _undo = new List<float[][]>();
+
+        // Counts changes, so a stroke that changed nothing can drop its undo step.
+        public int Version { get; private set; }
+        public bool CanUndo => _undo.Count > 0;
+
+        public InterventionModel(DistrictData district)
+        {
+            _d = district;
+            _source = district.HasEnmap ? MaterialSource.Enmap : MaterialSource.Sentinel2;
+            int kinds = Enum.GetValues(typeof(Intervention)).Length;
+            _share = new float[kinds][];
+            for (int k = 0; k < kinds; k++) _share[k] = new float[district.BlockCount];
+        }
+
+        MaterialSource _source;
+
+        // EnMAP when the district has it (not Los Angeles), else Sentinel-2. Switching keeps the plan and
+        // re-evaluates it with the other materials.
+        public MaterialSource Source
+        {
+            get => _source;
+            set
+            {
+                if (value == MaterialSource.Enmap && !_d.HasEnmap) value = MaterialSource.Sentinel2;
+                if (value == _source) return;
+                _source = value;
+                Version++;
+                Changed?.Invoke();
+            }
+        }
+
+        public bool UsesEnmap => _source == MaterialSource.Enmap;
+
+        // Keep in sync with aoi.yaml cool_roof (dts_per_albedo, albedo_after,
+        // albedo_high_performance) and interventions.high_performance_extra_delta.
+        public const float DtsPerAlbedo = -8f;
+        public const float StandardCoatingAlbedo = 0.70f;
+        public const float HighPerformanceCoatingAlbedo = 0.90f;
+
+        RoofCoating _coating = RoofCoating.Standard;
+
+        // Switching keeps the plan and re-evaluates the cool roofs with the other coating.
+        public RoofCoating Coating
+        {
+            get => _coating;
+            set
+            {
+                if (value == _coating) return;
+                _coating = value;
+                Version++;
+                Changed?.Invoke();
+            }
+        }
+
+        public float CoatingAlbedo =>
+            _coating == RoofCoating.HighPerformance ? HighPerformanceCoatingAlbedo : StandardCoatingAlbedo;
+
+        // Extra surface cooling per unit roof area coated, on top of the standard 0.70 coating:
+        // -8 K per unit albedo x (0.90 - 0.70) = -1.6 deg C. Zero for the standard coating.
+        public float CoatingExtraDelta => DtsPerAlbedo * DtsScale * (CoatingAlbedo - StandardCoatingAlbedo);
+
+        // ---------- ranges ----------
+
+        // Bottom of the published range, used for the Sentinel-2 effects' weak end.
+        public const float DtsPerAlbedoWeak = -4f;
+
+        EffectEnd _end = EffectEnd.Central;
+        public EffectEnd End => _end;
+
+        bool EnmapRanges => UsesEnmap && _d.enmap.HasRanges;
+
+        // Ranges exist for EnMAP districts exported by v1.4 and for every Sentinel-2 district.
+        public bool HasRanges => !UsesEnmap || EnmapRanges;
+
+        float Pick(float central, float weak, float strong) =>
+            _end == EffectEnd.Central || !EnmapRanges ? central : _end == EffectEnd.Weak ? weak : strong;
+
+        // Cool-roof and cool-pavement scale for the Sentinel-2 effects and the coating extra.
+        float DtsScale => _end switch
+        {
+            EffectEnd.Weak => (EnmapRanges ? _d.enmap.dtsPerAlbedoWeak : DtsPerAlbedoWeak) / DtsPerAlbedo,
+            EffectEnd.Strong when EnmapRanges => _d.enmap.dtsPerAlbedoStrong / DtsPerAlbedo,
+            _ => 1f,
+        };
+
+        // Any figure computed with every effect at one end, then back to Central.
+        public T AtEnd<T>(EffectEnd end, Func<T> figure)
+        {
+            var keep = _end;
+            _end = end;
+            try { return figure(); }
+            finally { _end = keep; }
+        }
+
+        // The plan's heat exposure with every effect weak, and with every effect strong.
+        public (float weak, float strong) ExposureRange() =>
+            (AtEnd(EffectEnd.Weak, () => TotalExposure()), AtEnd(EffectEnd.Strong, () => TotalExposure()));
+
+        // One block's temperature change with every effect weak / strong.
+        public (float weak, float strong) DeltaRange(int block) =>
+            (AtEnd(EffectEnd.Weak, () => DeltaLst(block)), AtEnd(EffectEnd.Strong, () => DeltaLst(block)));
+
+        // ---------- treatable areas (block-area shares) for the current source ----------
+        // Keep in sync with analysis enmap_materials.treatable_areas (EnMAP) and
+        // interventions.py (Sentinel-2).
+
+        // EnMAP's pale share of the roof materials (half and half where it sees neither).
+        float PaleShare(int block)
+        {
+            var b = _d.blocks;
+            float both = b.enmapPaleRoof[block] + b.enmapDustyRoof[block];
+            return both > 0f ? b.enmapPaleRoof[block] / both : 0.5f;
+        }
+
+        float Ground(int block) => Math.Max(0f, 1f - _d.blocks.roofFrac[block]);
+
+        // Darker roofs: dark roofs (Sentinel-2) or dusty roofs (EnMAP), on footprints.
+        public float DarkRoofArea(int block) => UsesEnmap
+            ? _d.blocks.roofFrac[block] * (1f - PaleShare(block)) : _d.blocks.darkRoofFrac[block];
+
+        public float PaleRoofArea(int block) => UsesEnmap
+            ? _d.blocks.roofFrac[block] * PaleShare(block) : _d.blocks.paleRoofFrac[block];
+
+        // Dark ground: dark ground (Sentinel-2) or asphalt on the ground (EnMAP).
+        public float DarkGroundArea(int block) => UsesEnmap
+            ? Math.Min(_d.blocks.enmapAsphalt[block], Ground(block)) : _d.blocks.darkGroundFrac[block];
+
+        public float SandArea(int block) => UsesEnmap
+            ? Math.Min(_d.blocks.enmapSand[block], Ground(block)) : _d.blocks.soilFrac[block];
+
+        // Effects per unit block area treated, for the current source.
+        // At the Weak / Strong end (ranges) they move within their evidence; Sentinel-2 trees and
+        // parks have no range (the proof-of-concept model).
+        public float CoolRoofDarkDelta => (UsesEnmap
+            ? Pick(_d.enmap.coolRoofDustyDeltaC, _d.enmap.coolRoofDustyDeltaCWeak, _d.enmap.coolRoofDustyDeltaCStrong)
+            : _d.model.coolRoofDarkDeltaC * DtsScale) + CoatingExtraDelta;
+        public float CoolRoofPaleDelta => (UsesEnmap
+            ? Pick(_d.enmap.coolRoofPaleDeltaC, _d.enmap.coolRoofPaleDeltaCWeak, _d.enmap.coolRoofPaleDeltaCStrong)
+            : _d.model.coolRoofPaleDeltaC * DtsScale) + CoatingExtraDelta;
+        public float TreesDelta => UsesEnmap
+            ? Pick(_d.enmap.treesDeltaC, _d.enmap.treesDeltaCWeak, _d.enmap.treesDeltaCStrong)
+            : _d.model.vegFrac - _d.model.darkGroundFrac;
+        public float CoolPavementDelta => UsesEnmap
+            ? Pick(_d.enmap.coolPavementDeltaC, _d.enmap.coolPavementDeltaCWeak, _d.enmap.coolPavementDeltaCStrong)
+            : _d.model.coolPavementDeltaC * DtsScale;
+        public float PocketParkDelta => UsesEnmap
+            ? Pick(_d.enmap.pocketParkDeltaC, _d.enmap.pocketParkDeltaCWeak, _d.enmap.pocketParkDeltaCStrong)
+            : _d.model.pocketParkDeltaC;
+
+        // Adoption caps exported from config (fallbacks for older district.json files).
+        public float TreeMaxShare => _d.model.treeMaxShare > 0f ? _d.model.treeMaxShare : 0.25f;
+        public float ParkMaxShare => _d.model.parkMaxShare > 0f ? _d.model.parkMaxShare : 0.5f;
+
+        public bool IsValid(int block) => _d.blocks.valid[block] == 1;
+
+        public float BaselineLst(int block) => _d.blocks.lstC[block];
+
+        // Block-area shares changed by each intervention (used for the maths and for colouring).
+        public float TreePlantedFrac(int block) =>
+            Share(Intervention.Trees, block) * TreeMaxShare * DarkGroundArea(block);
+
+        // Pavements coat the dark ground that trees have not taken.
+        public float PavementCoatedFrac(int block) =>
+            Share(Intervention.CoolPavement, block) * (DarkGroundArea(block) - TreePlantedFrac(block));
+
+        public float ParkGreenedFrac(int block) =>
+            Share(Intervention.PocketPark, block) * ParkMaxShare * SandArea(block);
+
+        // Delta LST (deg C, negative = cooler) for one block with its current interventions.
+        public float DeltaLst(int block)
+        {
+            if (!IsValid(block)) return 0f;
+            return MeasureDelta(Intervention.CoolRoof, block) + MeasureDelta(Intervention.Trees, block)
+                 + MeasureDelta(Intervention.CoolPavement, block) + MeasureDelta(Intervention.PocketPark, block);
+        }
+
+        // One measure's part of a block's Delta LST in the current plan (the parts add up).
+        public float MeasureDelta(Intervention kind, int block) =>
+            MeasureDeltaWith(kind, block, Share(Intervention.CoolRoof, block), Share(Intervention.Trees, block),
+                             Share(Intervention.CoolPavement, block), Share(Intervention.PocketPark, block));
+
+        // The same arithmetic for any shares (0..1 of each measure's full adoption in the block),
+        // so the plan builder can preview a plan without applying it.
+        float MeasureDeltaWith(Intervention kind, int block, float roof, float trees, float pavement, float park)
+        {
+            if (!IsValid(block)) return 0f;
+            float planted = trees * TreeMaxShare * DarkGroundArea(block);
+            return kind switch
+            {
+                Intervention.CoolRoof => roof * (CoolRoofDarkDelta * DarkRoofArea(block) + CoolRoofPaleDelta * PaleRoofArea(block)),
+                Intervention.Trees => TreesDelta * planted,
+                Intervention.CoolPavement => CoolPavementDelta * pavement * (DarkGroundArea(block) - planted),
+                _ => PocketParkDelta * park * ParkMaxShare * SandArea(block),
+            };
+        }
+
+        float DeltaWith(int block, float roof, float trees, float pavement, float park)
+        {
+            float sum = 0f;
+            foreach (Intervention k in Enum.GetValues(typeof(Intervention)))
+                sum += MeasureDeltaWith(k, block, roof, trees, pavement, park);
+            return sum;
+        }
+
+        // ---------- plan builder ----------
+
+        // Share of a block the four measures can change at all: roofs (cool roofs), dark ground
+        // (street trees, then cool pavements on the rest) and the park cap of bare sand.
+        public float TreatableShare(int block)
+        {
+            if (!IsValid(block)) return 0f;
+            return _d.blocks.roofFrac[block] + DarkGroundArea(block) + ParkMaxShare * SandArea(block);
+        }
+
+        // Heat exposure these measures (at this adoption) would remove from one block, from today.
+        public float RemovableExposure(int block, bool[] measures, float adoption)
+        {
+            if (!IsValid(block)) return 0f;
+            float S(Intervention k) => measures != null && measures[(int)k] ? adoption : 0f;
+            float delta = DeltaWith(block, S(Intervention.CoolRoof), S(Intervention.Trees), S(Intervention.CoolPavement), S(Intervention.PocketPark));
+            float after = Residents(block) * Math.Max(0f, BaselineLst(block) + delta - _d.model.heatReferenceC);
+            return Exposure(block, false) - after;
+        }
+
+        // Valid blocks in the builder's order (stable, as the report's targeted plan).
+        public List<int> RankBlocks(RankBy by, bool[] measures = null, float adoption = 1f)
+        {
+            var valid = Enumerable.Range(0, _d.BlockCount).Where(IsValid);
+            var ordered = by switch
+            {
+                RankBy.Temperature => valid.OrderByDescending(BaselineLst),
+                RankBy.Residents => valid.OrderByDescending(Residents).ThenByDescending(BaselineLst),
+                RankBy.CoolingPotential => valid.OrderByDescending(b => RemovableExposure(b, measures, adoption))
+                                                .ThenByDescending(b => Exposure(b, false)).ThenByDescending(BaselineLst),
+                _ => valid.OrderByDescending(b => Exposure(b, false)).ThenByDescending(BaselineLst),
+            };
+            return ordered.ToList();
+        }
+
+        // The blocks a plan covers: the first `share` of the ranking (1/3 of 576 = 192, as the report).
+        public List<int> PlanBlocks(RankBy by, float share, bool[] measures = null, float adoption = 1f)
+        {
+            var ranked = RankBlocks(by, measures, adoption);
+            int n = Math.Clamp((int)Math.Floor(ranked.Count * share + 1e-4f), 0, ranked.Count);
+            return ranked.GetRange(0, n);
+        }
+
+        public struct PlanPreview { public float exposure, residentsCooled, residentsAboveTypical, meanLst; public int blocks; }
+
+        // What a plan would do from today's district (nothing applied): the builder's preview.
+        public PlanPreview Preview(bool[] measures, RankBy by, float share, float adoption)
+        {
+            var chosen = new HashSet<int>(PlanBlocks(by, share, measures, adoption));
+            float S(Intervention k) => measures[(int)k] ? adoption : 0f;
+            var p = new PlanPreview { blocks = chosen.Count };
+            float lstSum = 0f;
+            int n = 0;
+            for (int i = 0; i < _d.BlockCount; i++)
+            {
+                if (!IsValid(i)) continue;
+                float delta = chosen.Contains(i)
+                    ? DeltaWith(i, S(Intervention.CoolRoof), S(Intervention.Trees), S(Intervention.CoolPavement), S(Intervention.PocketPark))
+                    : 0f;
+                float lst = BaselineLst(i) + delta;
+                p.exposure += Residents(i) * Math.Max(0f, lst - _d.model.heatReferenceC);
+                if (lst > _d.model.heatReferenceC) p.residentsAboveTypical += Residents(i);
+                if (delta < -0.01f) p.residentsCooled += Residents(i);
+                lstSum += lst;
+                n++;
+            }
+            p.meanLst = n == 0 ? 0f : lstSum / n;
+            return p;
+        }
+
+        // Replace the current plan with the builder's plan; one undo step.
+        public void ApplyPlan(bool[] measures, RankBy by, float share, float adoption)
+        {
+            SaveUndo();
+            var chosen = PlanBlocks(by, share, measures, adoption);
+            Batch(() =>
+            {
+                foreach (var arr in _share) Array.Clear(arr, 0, arr.Length);
+                Version++;
+                foreach (int b in chosen)
+                    for (int k = 0; k < _share.Length; k++)
+                        if (measures[k]) Apply((Intervention)k, b, Math.Clamp(adoption, 0f, 1f));
+            });
+        }
+
+        // Delta LST of one measure at full adoption in a block, on its own (no other measures):
+        // shadela.interventions.full_adoption_deltas. Pavements then coat all the dark ground.
+        public float FullAdoptionDelta(Intervention kind, int block)
+        {
+            if (!IsValid(block)) return 0f;
+            return kind switch
+            {
+                Intervention.CoolRoof => CoolRoofDarkDelta * DarkRoofArea(block) + CoolRoofPaleDelta * PaleRoofArea(block),
+                Intervention.Trees => TreesDelta * TreeMaxShare * DarkGroundArea(block),
+                Intervention.CoolPavement => CoolPavementDelta * DarkGroundArea(block),
+                _ => PocketParkDelta * ParkMaxShare * SandArea(block),
+            };
+        }
+
+        public float Lst(int block) => BaselineLst(block) + DeltaLst(block);
+
+        // Dark (or dusty) share of the uncoated roof area, for colouring roofs.
+        public float DarkRoofShareOfRoofs(int block)
+        {
+            float dark = DarkRoofArea(block), all = dark + PaleRoofArea(block);
+            return all <= 0f ? 0f : dark / all;
+        }
+
+        public void Apply(Intervention kind, int block, float amount)
+        {
+            if (block < 0 || !IsValid(block)) return;
+            var arr = _share[(int)kind];
+            float next = Math.Clamp(arr[block] + amount, 0f, 1f);
+            if (next == arr[block]) return;
+            arr[block] = next;
+            Version++;
+            if (_batch == 0) Changed?.Invoke();
+        }
+
+        // Many changes as one: listeners hear about them once, at the end.
+        int _batch;
+        void Batch(Action changes)
+        {
+            int before = Version;
+            _batch++;
+            try { changes(); }
+            finally { _batch--; }
+            if (_batch == 0 && Version != before) Changed?.Invoke();
+        }
+
+        // The report's targeted plan: the riskiest third of valid blocks by today's heat exposure,
+        // ties broken by surface temperature, hottest first (shadela.interventions.targeted_plan_delta).
+        public List<int> TargetedPlanBlocks()
+        {
+            // Stable ordering, as AutoTest and DemoRecorder rank, so all three cool the same blocks.
+            var ranked = Enumerable.Range(0, _d.BlockCount).Where(IsValid)
+                .OrderByDescending(b => Exposure(b, false)).ThenByDescending(BaselineLst).ToList();
+            return ranked.GetRange(0, ranked.Count / 3);
+        }
+
+        // The targeted plan's measures for the current source. Sentinel-2: the config's measures
+        // (model.planMeasures; Los Angeles: cool roofs + street trees + cool pavements, as bare
+        // ground is rare), else cool roofs + pocket parks. EnMAP: cool roofs + street trees + cool pavements: the roofs, and both street
+        // measures on the asphalt EnMAP sees as the large hot surface (a third of the district);
+        // cool pavements cover the asphalt the trees leave (enmap_materials.plan_figures). Where the
+        // analysis adds pocket parks (enmap.targetedParks, for districts with open sand), they join the plan.
+        bool TargetedParks => UsesEnmap && _d.enmap != null && _d.enmap.targetedParks == 1;
+
+        public Intervention[] TargetedMeasures => UsesEnmap
+            ? (TargetedParks
+                ? new[] { Intervention.CoolRoof, Intervention.Trees, Intervention.CoolPavement, Intervention.PocketPark }
+                : new[] { Intervention.CoolRoof, Intervention.Trees, Intervention.CoolPavement })
+            : ExportedPlan ?? new[] { Intervention.CoolRoof, Intervention.PocketPark };
+
+        public string TargetedPlanName => string.Join(" + ", TargetedMeasures.Select(ShortName));
+
+        static string ShortName(Intervention k) => k switch
+        {
+            Intervention.CoolRoof => "roofs",
+            Intervention.Trees => "trees",
+            Intervention.CoolPavement => "pavements",
+            _ => "parks",
+        };
+
+        // model.planMeasures as measures, in the app's order; null when the export has none.
+        Intervention[] ExportedPlan
+        {
+            get
+            {
+                var names = _d.model.planMeasures;
+                if (names == null || names.Length == 0) return null;
+                var all = new (string name, Intervention kind)[]
+                {
+                    ("cool_roofs", Intervention.CoolRoof), ("street_trees", Intervention.Trees),
+                    ("cool_pavements", Intervention.CoolPavement), ("pocket_parks", Intervention.PocketPark),
+                };
+                var plan = all.Where(m => System.Array.IndexOf(names, m.name) >= 0).Select(m => m.kind).ToArray();
+                return plan.Length > 0 ? plan : null;
+            }
+        }
+
+        // TargetedMeasures on TargetedPlanBlocks, added to the current plan; one undo step.
+        public void ApplyTargetedPlan()
+        {
+            SaveUndo();
+            int before = Version;
+            var kinds = TargetedMeasures;
+            Batch(() =>
+            {
+                foreach (int b in TargetedPlanBlocks())
+                    foreach (var kind in kinds) Apply(kind, b, 1f);
+            });
+            if (Version == before) DropUndo();
+        }
+
+        // District heat exposure if one measure were applied in every block at full adoption,
+        // on its own (shadela.interventions.exposure_reduction_summary).
+        public float ExposureIfEverywhere(Intervention kind)
+        {
+            float sum = 0f;
+            for (int i = 0; i < _d.BlockCount; i++)
+            {
+                if (!IsValid(i)) continue;
+                sum += Residents(i) * Math.Max(0f, BaselineLst(i) + FullAdoptionDelta(kind, i) - _d.model.heatReferenceC);
+            }
+            return sum;
+        }
+
+        // Heat exposure the current plan removes, split by measure. In each block the removal is
+        // shared out in proportion to each measure's part of the block's cooling, so the four
+        // parts add up to the total removed.
+        public float[] ExposureRemovedByMeasure()
+        {
+            var removed = new float[_share.Length];
+            for (int i = 0; i < _d.BlockCount; i++)
+            {
+                float delta = DeltaLst(i);
+                if (delta >= -1e-6f) continue;
+                float gone = Exposure(i, false) - Exposure(i);
+                if (gone <= 0f) continue;
+                for (int k = 0; k < removed.Length; k++) removed[k] += gone * MeasureDelta((Intervention)k, i) / delta;
+            }
+            return removed;
+        }
+
+        // Blocks with any measure on them.
+        public int TreatedBlocks()
+        {
+            int n = 0;
+            for (int i = 0; i < _d.BlockCount; i++)
+                foreach (var arr in _share)
+                    if (arr[i] >= 0.01f) { n++; break; }
+            return n;
+        }
+
+        // The blocks with the most heat exposure right now (with the plan), most first; only
+        // blocks that still have some. Ties by surface temperature, as the targeted plan.
+        public List<int> RiskiestBlocks(int count) =>
+            Enumerable.Range(0, _d.BlockCount).Where(b => Exposure(b) > 0f)
+                .OrderByDescending(b => Exposure(b)).ThenByDescending(Lst).Take(count).ToList();
+
+        public void ResetAll()
+        {
+            if (HasPlan) SaveUndo();
+            foreach (var arr in _share) Array.Clear(arr, 0, arr.Length);
+            Version++;
+            Changed?.Invoke();
+        }
+
+        // True when any block has any measure on it.
+        public bool HasPlan
+        {
+            get
+            {
+                foreach (var arr in _share)
+                    foreach (float v in arr)
+                        if (v > 0f) return true;
+                return false;
+            }
+        }
+
+        public void SaveUndo()
+        {
+            var copy = new float[_share.Length][];
+            for (int k = 0; k < _share.Length; k++) copy[k] = (float[])_share[k].Clone();
+            _undo.Add(copy);
+            if (_undo.Count > MaxUndo) _undo.RemoveAt(0);
+        }
+
+        // Forget the last undo step (a stroke that changed nothing).
+        public void DropUndo()
+        {
+            if (_undo.Count > 0) _undo.RemoveAt(_undo.Count - 1);
+        }
+
+        // Back to the plan before the last stroke or Reset all.
+        public bool Undo()
+        {
+            if (_undo.Count == 0) return false;
+            var last = _undo[_undo.Count - 1];
+            _undo.RemoveAt(_undo.Count - 1);
+            for (int k = 0; k < _share.Length; k++) Array.Copy(last[k], _share[k], _share[k].Length);
+            Version++;
+            Changed?.Invoke();
+            return true;
+        }
+
+        public float Share(Intervention kind, int block) => _share[(int)kind][block];
+
+        // ---------- treated areas and saved plans (app v1.4 planner tools) ----------
+
+        public float BlockAreaM2 => _d.blockSize * _d.blockSize;
+
+        // Roof area coated in a block (block-area share): all roofs at full adoption.
+        public float RoofCoatedFrac(int block) =>
+            IsValid(block) ? Share(Intervention.CoolRoof, block) * _d.blocks.roofFrac[block] : 0f;
+
+        // Square metres each measure changes in one block: roofs coated, tree canopy planted,
+        // pavement coated, park greened.
+        public float TreatedAreaM2(Intervention kind, int block)
+        {
+            if (!IsValid(block)) return 0f;
+            float frac = kind switch
+            {
+                Intervention.CoolRoof => RoofCoatedFrac(block),
+                Intervention.Trees => TreePlantedFrac(block),
+                Intervention.CoolPavement => PavementCoatedFrac(block),
+                _ => ParkGreenedFrac(block),
+            };
+            return frac * BlockAreaM2;
+        }
+
+        public float[] TreatedAreaM2()
+        {
+            var area = new float[_share.Length];
+            for (int i = 0; i < _d.BlockCount; i++)
+                for (int k = 0; k < area.Length; k++) area[k] += TreatedAreaM2((Intervention)k, i);
+            return area;
+        }
+
+        // A plan to come back to: every share plus the materials and coating it was made with.
+        public class Snapshot
+        {
+            internal float[][] shares;
+            public MaterialSource Source { get; internal set; }
+            public RoofCoating Coating { get; internal set; }
+        }
+
+        public Snapshot Capture()
+        {
+            var copy = new float[_share.Length][];
+            for (int k = 0; k < _share.Length; k++) copy[k] = (float[])_share[k].Clone();
+            return new Snapshot { shares = copy, Source = _source, Coating = _coating };
+        }
+
+        // Today: no measures, with the current materials and coating (the swipe's default left side).
+        public Snapshot Empty()
+        {
+            var zero = new float[_share.Length][];
+            for (int k = 0; k < _share.Length; k++) zero[k] = new float[_d.BlockCount];
+            return new Snapshot { shares = zero, Source = _source, Coating = _coating };
+        }
+
+        // A plan's share of one measure in one block (trees and rings of the swipe's left side).
+        public static float Share(Snapshot s, Intervention kind, int block) => s.shares[(int)kind][block];
+
+        // Back to a saved plan (Undo takes it back).
+        public void Restore(Snapshot s)
+        {
+            if (s == null) return;
+            SaveUndo();
+            for (int k = 0; k < _share.Length; k++) Array.Copy(s.shares[k], _share[k], _share[k].Length);
+            _source = s.Source == MaterialSource.Enmap && !_d.HasEnmap ? MaterialSource.Sentinel2 : s.Source;
+            _coating = s.Coating;
+            Version++;
+            Changed?.Invoke();
+        }
+
+        // Run a figure as if a saved plan were applied, then put the current plan back.
+        public T With<T>(Snapshot s, Func<T> figure)
+        {
+            var keep = Capture();
+            for (int k = 0; k < _share.Length; k++) Array.Copy(s.shares[k], _share[k], _share[k].Length);
+            _source = s.Source == MaterialSource.Enmap && !_d.HasEnmap ? MaterialSource.Sentinel2 : s.Source;
+            _coating = s.Coating;
+            try { return figure(); }
+            finally
+            {
+                for (int k = 0; k < _share.Length; k++) Array.Copy(keep.shares[k], _share[k], _share[k].Length);
+                _source = keep.Source;
+                _coating = keep.Coating;
+            }
+        }
+
+        // District mean surface temperature over valid blocks, before or after interventions.
+        public float MeanLst(bool withInterventions = true)
+        {
+            float sum = 0f;
+            int n = 0;
+            for (int i = 0; i < _d.BlockCount; i++)
+            {
+                if (!IsValid(i)) continue;
+                sum += withInterventions ? Lst(i) : BaselineLst(i);
+                n++;
+            }
+            return n == 0 ? 0f : sum / n;
+        }
+
+        // District mean delta LST over valid blocks.
+        public float MeanDelta()
+        {
+            float sum = 0f;
+            int n = 0;
+            for (int i = 0; i < _d.BlockCount; i++)
+            {
+                if (!IsValid(i)) continue;
+                sum += DeltaLst(i);
+                n++;
+            }
+            return n == 0 ? 0f : sum / n;
+        }
+
+        // Heat exposure (heat risk): residents x degrees above the reference surface temperature.
+        // Mirrors shadela.population.heat_exposure.
+        public float Residents(int block) => IsValid(block) ? Math.Max(0f, _d.blocks.population[block]) : 0f;
+
+        public float Exposure(int block, bool withInterventions = true)
+        {
+            if (!IsValid(block)) return 0f;
+            float lst = withInterventions ? Lst(block) : BaselineLst(block);
+            return Residents(block) * Math.Max(0f, lst - _d.model.heatReferenceC);
+        }
+
+        public float TotalExposure(bool withInterventions = true)
+        {
+            float sum = 0f;
+            for (int i = 0; i < _d.BlockCount; i++) sum += Exposure(i, withInterventions);
+            return sum;
+        }
+
+        public float TotalResidents()
+        {
+            float sum = 0f;
+            for (int i = 0; i < _d.BlockCount; i++) sum += Residents(i);
+            return sum;
+        }
+
+        // Residents living in blocks hotter than the typical block (the heat-exposure reference).
+        public float ResidentsAboveTypical(bool withInterventions = true)
+        {
+            float sum = 0f;
+            for (int i = 0; i < _d.BlockCount; i++)
+            {
+                if (!IsValid(i)) continue;
+                float lst = withInterventions ? Lst(i) : BaselineLst(i);
+                if (lst > _d.model.heatReferenceC) sum += Residents(i);
+            }
+            return sum;
+        }
+
+        // The blocks the plan treats (any measure on them, as TreatedBlocks): how many, their mean
+        // surface temperature before and after, and the largest cooling of one block. A treated
+        // block with nothing to change (no roofs, no sand) counts, at zero cooling.
+        public (int blocks, float before, float after, float maxCooling) TreatedCooling()
+        {
+            int n = 0;
+            float before = 0f, after = 0f, max = 0f;
+            for (int i = 0; i < _d.BlockCount; i++)
+            {
+                if (!IsValid(i) || !_share.Any(arr => arr[i] >= 0.01f)) continue;
+                float delta = DeltaLst(i);
+                n++;
+                before += BaselineLst(i);
+                after += BaselineLst(i) + delta;
+                max = Math.Min(max, delta);
+            }
+            return n == 0 ? (0, 0f, 0f, 0f) : (n, before / n, after / n, max);
+        }
+
+        // Residents living in blocks whose surface temperature the interventions lowered.
+        public float ResidentsInCooledBlocks()
+        {
+            float sum = 0f;
+            for (int i = 0; i < _d.BlockCount; i++)
+                if (DeltaLst(i) < -0.01f) sum += Residents(i);
+            return sum;
+        }
+    }
+}

@@ -1,0 +1,190 @@
+# Single source of truth for geography, dates and thresholds.
+# Every script reads this file via shadela.config.load_config(); nothing is hardcoded elsewhere.
+
+# Projected CRS for all analysis: WGS 84 / UTM zone 11N (Los Angeles sits at ~118.4 W).
+crs: "EPSG:32611"
+
+# Analysis pixel size (m). Landsat and EnMAP are native 30 m; Sentinel-2 is resampled onto this grid.
+pixel_size: 30
+# Block size (m). 90 m = 3x3 analysis pixels, close to Landsat's 100 m native thermal resolution.
+# Blocks are the unit of every number shown to the user.
+block_size: 90
+
+# Display district: what the app renders, ~2.2 x 2.2 km. Pacoima, north-east San Fernando Valley,
+# around Van Nuys Blvd and San Fernando Rd. Chosen as the most populous 2.2 km window in Pacoima
+# (2020 Census blocks, ~28,000 residents); it sits just north of Whiteman Airport.
+display_aoi:
+  name: "Pacoima"
+  city: "Los Angeles"
+  bbox_wgs84: [-118.425, 34.265, -118.401, 34.285]  # [min_lon, min_lat, max_lon, max_lat]
+
+# Model area: larger area used only to fit the regression, so the model sees thousands of
+# blocks with real variation in materials and vegetation (~13 x 13 km of the east San Fernando
+# Valley: Pacoima, Arleta, Sun Valley, Sylmar, San Fernando, Mission Hills, Panorama City,
+# North Hollywood's north edge; Van Nuys Airport on its west edge).
+model_aoi:
+  bbox_wgs84: [-118.49, 34.197, -118.35, 34.313]
+
+# Only blocks that are actually urban are used to fit the model (drops open land: washes,
+# spreading grounds, foothills, airfields).
+min_building_coverage: 0.10
+
+# Buildings: LA County LARIAC building outlines (shadela.lariac), surveyed from aerial imagery
+# with a LiDAR height on every building. OpenStreetMap's LA buildings were imported from an older
+# LARIAC release (2014), so this is the same source, newer and with heights everywhere.
+buildings_source: lariac
+lariac:
+  # Countywide Building Outlines (2020), LARIAC6, LA County Enterprise GIS (public, no login).
+  url: "https://services.arcgis.com/RmCCgQtiZLDCtblq/arcgis/rest/services/Countywide_Building_Outlines_(2020)/FeatureServer/0"
+# LARIAC is a complete survey, so the data-confidence footprint check (quality.py) passes every
+# block. Checked 12 Dec 2026 in the Pacoima district: LARIAC 123.6 ha of roof vs Overture
+# (OpenStreetMap + Microsoft ML Buildings) 123.2 ha, 2.2-2.5 % of area in one but not the other;
+# Microsoft-only detections add 0.9 ha. GHSL's 100 m built-up surface reads ~55 % higher than
+# either, so the GHSL ratio would wrongly mark most blocks medium or low.
+footprints_complete: true
+# Only used when buildings_source is not lariac: true = download live OSM (cached).
+osm_refresh: true
+
+# Scene selection: summer daytime, several years, median composite (more robust than one scene).
+# July-September, not June-August: the San Fernando Valley's hottest months run into
+# September, and June mornings often have the marine layer ("June gloom").
+dates:
+  years: [2023, 2024, 2025]
+  months: [7, 8, 9]
+max_cloud_cover: 10
+
+# Air-temperature check (shadela.air, run by air_check.py): Landsat surface temperature against
+# the nearest weather station with hourly data for the study years. Whiteman Airport (KWHP), in
+# Pacoima itself, stopped reporting to NOAA ISD in 2005, so the check uses Van Nuys Airport, about
+# 10 km south-west of the district on the model area's west edge. One station cannot test
+# block-to-block air differences; it tests whether hot-surface mornings are hot-air mornings.
+air_check:
+  station:
+    id: "72288623130"            # NOAA ISD (USAF 722886, WBAN 23130), METAR KVNY
+    name: "Van Nuys Airport"
+    lat: 34.212
+    lon: -118.491
+  station_radius_m: 500          # Surface temperature around the station
+  max_gap_min: 40                # Station report within 40 min of the Landsat overpass
+  utc_offset_h: -7               # Pacific Daylight Time, all of July-September
+  daytime_hours_local: [9, 19]   # Local hours searched for the day's highest air temperature
+
+# Spatial cross-validation tile size (m). Blocks inside the same tile never straddle train/test.
+cv_tile_size: 1000
+cv_folds: 5
+
+# Sentinel-2 classification thresholds.
+# Classes: vegetation, dark (asphalt, dark roofs), bright (light concrete, pale roofs), soil.
+# In the San Fernando Valley "soil" is bare dirt, dry summer grass and gravel; it covers only
+# ~2 % of urban blocks, so its fitted coefficient is weak (it fits as slightly cooler than pale
+# surfaces) and pocket parks are not part of the plan below.
+s2_classification:
+  ndvi_vegetation: 0.30
+  # Mean visible reflectance (B02, B03, B04) separating dark from bright surfaces.
+  brightness_dark_max: 0.14
+  # Bare Soil Index above which a bright pixel is soil: the best single split between roof
+  # pixels and open ground. The test on the San Fernando Valley (notebook 02, LARIAC roofs vs
+  # open ground > 300 m from any footprint) gives 0.133 at 87% balanced accuracy, close to this
+  # default, which is kept.
+  bsi_soil_min: 0.137
+
+# Cool-roof effect. "literature" (default) or "regression" (use -coef(dark_roof_frac) once the
+# fitted coefficient is physically plausible, e.g. after EnMAP classification).
+# Sentinel-2 data gives a negative dark-roof coefficient (dark roofs look cooler, likely building
+# shadow and trees over roofs), so the fitted value cannot be used.
+cool_roof:
+  method: literature
+  # Roof surface temperature change per unit roof albedo increase (K). Wang, Huang & Li (2020),
+  # "Where Are White Roofs More Effective in Cooling the Surface?", Geophysical Research Letters
+  # 47, e2020GL087853: JJA daily-mean values mostly -8 to -4 K, with the Arabian Peninsula and
+  # Mediterranean among the most sensitive regions. -8 K is the top of that range. It is a daily
+  # mean, so it is conservative for Landsat's ~10:30 daytime overpass.
+  dts_per_albedo: -8.0
+  # Dark roof / pavement baseline albedo: weathered asphalt and dark asphalt shingle, within the
+  # weathered-asphalt range 0.10-0.15 of the ACPA table below.
+  albedo_dark_roof: 0.12
+  # Pale (weathered gray concrete) roof albedo: midpoint of 0.20-0.30 for weathered gray
+  # portland cement concrete, American Concrete Pavement Association, "Albedo: A Measure of
+  # Pavement Surface Reflectance", R&T Update 3.05 (2002), Table 1 (field measurements).
+  albedo_pale_roof: 0.25
+  # Cool-roof albedo of Wang et al. (2020) Case 4: a white low-slope roof. An UPPER BOUND for
+  # Pacoima, where most homes have pitched shingle or tile roofs: LA's cool roof rule (Ordinance
+  # 183149, homes since 1 Oct 2014) asks for an aged solar reflectance of only ~0.25 on steep
+  # slopes vs ~0.65 on low slopes (docs/intervention_research.md).
+  albedo_after: 0.70
+  # High-performance (radiative-cooling) paint for the app's ROOF COAT switch: a sensitivity
+  # test only (interventions.high_performance_extra_delta). Counts the extra sunlight reflected,
+  # not the extra infrared emission; dust and ageing lower any coating's albedo.
+  albedo_high_performance: 0.90
+  # "regression" only replaces the dark-roof term; pale roofs are the model's reference
+  # category, so their effect always comes from the literature values above.
+
+# Cool pavements: reflective coating on asphalt / dark ground. Same dts_per_albedo as cool roofs,
+# i.e. -2.24 C per unit of block area coated. Cross-check in Pacoima itself: ~700,000 ft2 of
+# streets were coated from July 2022, and side-by-side measurements found surfaces ~2.6 C
+# cooler on average (Taha 2024, Environmental Research Communications 6, 035016,
+# doi:10.1088/2515-7620/ad2a8e; funded by the coating's maker). Cool coatings on asphalt start
+# above ~0.5 albedo (Hendel, "Cool Pavements", 2024, arXiv:2409.12242); 0.40 allows for wear.
+cool_pavement:
+  albedo_before: 0.12   # Weathered asphalt, same baseline as dark roofs.
+  albedo_after: 0.40
+
+# Adoption caps (assumptions, stated in the app and report):
+interventions:
+  # Street trees can cover at most this share of a block's dark ground (canopy vs. traffic).
+  tree_max_share_of_dark_ground: 0.25
+  # Pocket parks can green at most this share of a block's bare ground (paths, facilities).
+  park_max_share_of_sand: 0.5
+
+# The targeted plan (results, app screenshot): these measures on the riskiest third of the
+# district's blocks. Asphalt is Pacoima's large hot surface (34 % of the district) and bare
+# ground is rare (2 %), so street measures replace pocket parks.
+targeted_plan:
+  measures: [cool_roofs, street_trees, cool_pavements]
+
+# No footprint fill: LARIAC maps every building in the county. (For a city without complete
+# footprints, `footprint_fill` adds machine-learned outlines from an Overture snapshot made by
+# fetch_footprints.py.)
+
+# Building heights: OSM `height` -> OSM `building:levels` x storey height
+#   -> Google Open Buildings 2.5D Temporal 2023 (median inside footprint) -> default.
+storey_height_m: 3.2
+default_levels: 5
+# Minimum Open Buildings pixels (4 m) with height inside a footprint to trust its median.
+open_buildings_min_pixels: 3
+# Next height fallback: GHSL GHS-BUILT-H 2018 (global, 100 m average building height), for
+# footprints left without a height (about 1 % of LARIAC outlines have no HEIGHT).
+ghsl_heights: true
+
+# Heat risk = heat exposure = residents x degrees C above a reference surface temperature.
+# Residents: 2020 Census blocks (POP100), spread over the building footprints inside each block
+# (shadela.census). An LA Census block is usually one street block, much finer than WorldPop.
+population_source: census_blocks
+worldpop:
+  # Fallback only (population_source: worldpop): WorldPop Global2 R2025A, 100 m, constrained,
+  # 2024. CC BY 4.0.
+  url: "https://data.worldpop.org/GIS/Population/Global_2015_2030/R2025A/2024/USA/v1/100m/constrained/usa_pop_2024_CN_100m_R2025A_v1.tif"
+# Reference: median summer LST of the urban training blocks in the model area, i.e. heat
+# exposure counts only degrees above what is typical for the built-up east San Fernando Valley.
+heat_reference: urban_median
+
+# Urban growth from Google Open Buildings 2.5D Temporal (annual layers 2016-2023).
+growth:
+  # A 4 m pixel is built when building_presence (model confidence 0-1) is at least this.
+  # The values are strongly two-peaked (most pixels near 0 or 1); 0.4 and 0.6 are reported as a
+  # sensitivity check.
+  presence_min: 0.5
+  # A block counts as built-up at this building cover, the same cut-off as min_building_coverage.
+  built_block_min: 0.10
+  # A built-up block counts as "denser" when its building cover rose by at least this much.
+  denser_min: 0.05
+  first_year: 2016
+  last_year: 2023
+
+# Google Open Buildings 2.5D Temporal does not cover the United States (it covers Africa, South
+# and South-East Asia, Latin America): no urban-growth view yet. Heights come from LARIAC.
+open_buildings: false
+
+# No hyperspectral data processed for Los Angeles yet (EnMAP needs a DLR login; NASA EMIT and
+# AVIRIS cover LA and are the natural next step). The materials come from Sentinel-2.
+enmap: false

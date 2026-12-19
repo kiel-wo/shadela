@@ -1,0 +1,336 @@
+using System;
+using UnityEngine;
+
+namespace ShadeLA
+{
+    // Mirrors export/district.json, written by analysis/src/shadela/export.py.
+    // World origin = south-west corner of the block grid. +X = east, +Z = north, metres.
+    // Block arrays are row-major with row 0 = south.
+
+    [Serializable]
+    public class DistrictData
+    {
+        public int schemaVersion;
+        public string name;
+        public string crs;
+        public double originX;
+        public double originY;
+        public float blockSize;
+        public int rows;
+        public int cols;
+        public BlockArrays blocks;
+        public BuildingArrays buildings;
+        public ModelCoefficients model;
+        public SourceInfo[] sources;     // Satellite scenes the analysis used.
+        public float[] previewBbox;      // [min_lon, min_lat, max_lon, max_lat] for archive previews.
+        public HyperspectralInfo hyperspectral;
+        public EnmapInfo enmap;          // EnMAP material fractions and their heat model (none for Los Angeles).
+        public FlyInInfo flyIn;          // Sentinel-2 close-up for the globe fly-in.
+        public GrowthInfo growth;        // Urban growth summary (Growth view).
+        public string city;              // e.g. "Los Angeles"
+        public HeightSources heightSources;   // where the buildings' heights come from
+        public string populationSource;  // "census_blocks" (US), "worldpop", or "ghs_pop" where WorldPop has no file
+        public DataQualityInfo dataQuality;  // confidence label shares and thresholds (quality.py)
+
+        public string CityName => string.IsNullOrEmpty(city) ? "Los Angeles" : city;
+        public bool HasHeightSources => heightSources != null &&
+            heightSources.osmHeight + heightSources.osmLevels + heightSources.openBuildings + heightSources.ghsl +
+            heightSources.lariac + heightSources.@default > 0.5f;
+
+        // Buildings from LA County's LARIAC survey (outlines and LiDAR heights) instead of OpenStreetMap.
+        public bool BuildingsFromLariac => HasHeightSources && heightSources.lariac > 0.5f;
+        // Footprints from a complete official survey: every block counts as fully mapped.
+        public bool FootprintsSurveyed => HasQuality && !string.IsNullOrEmpty(dataQuality.footprintSurvey);
+        public string FootprintsName => BuildingsFromLariac ? "LA County LARIAC 2020" : "OpenStreetMap";
+
+        // A data-confidence label for every block (analysis quality.py).
+        public bool HasQuality => dataQuality != null && dataQuality.available == 1 &&
+                                  blocks.confidence != null && blocks.confidence.Length == BlockCount;
+
+        public bool ResidentsFromGhsl => populationSource == "ghs_pop";
+        public bool ResidentsFromCensus => populationSource == "census_blocks";
+        // Short name of the residents layer, its year and its credit line.
+        public string ResidentsName => ResidentsFromCensus ? "US Census 2020" : ResidentsFromGhsl ? "GHS-POP 2025" : "WorldPop 2024";
+        public string ResidentsYear => ResidentsFromCensus ? "2020" : ResidentsFromGhsl ? "2025" : "2024";
+        public string ResidentsCredit => ResidentsFromCensus
+            ? "Residents: US Census Bureau, 2020 Census blocks (P.L. 94-171), placed on building footprints"
+            : ResidentsFromGhsl ? "Residents: GHSL GHS-POP 2025, European Commission JRC (CC BY 4.0)"
+                                : "Residents: WorldPop 2024 (CC BY 4.0)";
+
+        // How far this city's results are checked (app v1.4 trust badge). Tested: its own
+        // materials library checked by eye, the heat model tested on hidden areas and on real
+        // change 2016–2023. Checks pending: the pipeline runs and the model is scored on
+        // hidden areas, but the materials are not checked by eye in this city.
+        public bool Tested => HasEnmap && enmap.LibraryCheckedHere;
+        public string TrustLabel => Tested ? "TESTED" : "CHECKS PENDING";
+        public string TrustColor => Tested ? "#4CD08A" : "#FFB547";
+        public float ModelR2 => HasEnmap ? enmap.r2Enmap : model.r2SpatialCv;
+        public string TrustReason => Tested
+            ? "materials checked by eye, model tested on hidden areas and on 2016–2023 change"
+            : HasEnmap ? "materials library borrowed from another city, not yet checked by eye here"
+                       : "Sentinel-2 materials, not yet checked against ground surveys";
+        public string TrustLine =>
+            $"<color={TrustColor}>{TrustLabel}</color> · {TrustReason} · heat model R² {ModelR2:0.00} on hidden 1 km areas";
+
+        // EnMAP fractions for every block and the heat model built on them (a confirmed library).
+        public bool HasEnmap => enmap != null && enmap.available == 1 && blocks.enmapSand != null
+                                && blocks.enmapSand.Length == BlockCount;
+
+        public bool HasGrowth => growth != null && growth.available == 1
+                                 && blocks.growthClass != null && blocks.growthClass.Length == BlockCount;
+
+        public int BlockCount => rows * cols;
+
+        public static DistrictData FromJson(string json)
+        {
+            var data = JsonUtility.FromJson<DistrictData>(json);
+            if (data.schemaVersion != 1)
+                throw new InvalidOperationException($"Unsupported district schema {data.schemaVersion}");
+            return data;
+        }
+
+        public int BlockAt(Vector3 world)
+        {
+            int col = Mathf.FloorToInt(world.x / blockSize);
+            int row = Mathf.FloorToInt(world.z / blockSize);
+            if (col < 0 || col >= cols || row < 0 || row >= rows) return -1;
+            return row * cols + col;
+        }
+
+        public Vector3 BlockCentre(int index) =>
+            new Vector3((index % cols + 0.5f) * blockSize, 0f, (index / cols + 0.5f) * blockSize);
+    }
+
+    [Serializable]
+    public class BlockArrays
+    {
+        public int[] valid;
+        public float[] lstC;
+        public float[] vegFrac;
+        public float[] darkRoofFrac;
+        public float[] paleRoofFrac;
+        public float[] darkGroundFrac;
+        public float[] soilFrac;
+        public float[] roofFrac;
+        public float[] meanHeightM;
+        public float[] population;   // Residents per block (US: Census 2020 blocks).
+        // Building cover in the first / last growth year (Open Buildings Temporal) and the
+        // Growth-view class: 0 still open, 1 built before, 2 built before and denser, 3 newly built.
+        public float[] builtFirst;
+        public float[] builtLast;
+        public int[] growthClass;
+        // EnMAP fractions per block (FCLS unmixing with the confirmed spectral library; they sum
+        // to 1 with shade). Absent for cities without a library.
+        public float[] enmapSand;
+        public float[] enmapPaleRoof;
+        public float[] enmapDustyRoof;
+        public float[] enmapAsphalt;
+        public float[] enmapVegetation;
+        public float[] enmapShade;
+        // Data confidence per block (quality.py): 0 low, 1 medium, 2 high; the check that set
+        // it (0 footprints, 1 heights, 2 residents, -1 all high); footprint area mapped as a
+        // share of the built-up area seen from space (-999 where almost nothing is built); and the
+        // footprint-area shares with a measured height and with a coarse GHSL height (-999: no buildings).
+        public int[] confidence;
+        public int[] confidenceReason;
+        public float[] footprintCompleteness;
+        public float[] heightMeasuredShare;
+        public float[] heightGhslShare;
+        public float[] footprintFilledShare;  // footprint area from Google / Microsoft outlines (Overture)
+    }
+
+    // How far the district's inputs can be trusted (quality.py summary).
+    [Serializable]
+    public class DataQualityInfo
+    {
+        public int available;
+        public float high;               // shares of measured blocks per label
+        public float medium;
+        public float low;
+        public float footprintHigh;      // mapped share for "high" / "medium" footprints
+        public float footprintMedium;
+        public float heightShare;        // measured-height share for "high" heights
+        public string footprintReference; // what the OSM footprints were checked against
+        public float footprintsFilled;   // share of buildings from machine-learned outlines (OSM gaps)
+        public float filledMaxHigh;      // above this filled share a block's footprints are at best medium
+        public string footprintSurvey;   // a complete official footprint survey (e.g. LARIAC), else empty
+    }
+
+    // EnMAP material model (analysis enmap_materials.py): what the cooling measures do when the
+    // block materials come from EnMAP, and the figures the analysis computed with it.
+    [Serializable]
+    public class EnmapInfo
+    {
+        public int available;
+        public string sceneId;
+        public string acquired;
+        public int libraryPixels;
+        public string library;
+        // 1: the city's own library, checked by eye; 0: the reference library borrowed.
+        public int libraryLocal;
+        // Heat model, same blocks and held-out 1 km tiles: Sentinel-2 shares vs EnMAP fractions.
+        // Version 2 (app v1.4) adds the SWIR band depths and Landsat's 100 m thermal footprint.
+        public int modelVersion;
+        public float footprintFwhmM;
+        public int modelBlocks;
+        public float r2Sentinel2;
+        public float maeSentinel2;
+        public float r2EnmapV1;
+        public float maeEnmapV1;
+        public float r2Enmap;
+        public float maeEnmap;
+        public float r2Enmap2km;
+        public float r2Enmap3km;
+        public string[] warnings;
+        // Exports before v1.4 had no libraryLocal: their library was their own.
+        public bool LibraryCheckedHere => libraryLocal == 1 || modelVersion < 2;
+        // Broadband albedo measured from each library spectrum.
+        public float albedoPaleRoof;
+        public float albedoDustyRoof;
+        public float albedoAsphalt;
+        public float albedoSand;
+        // Surface temperature change per unit block area treated.
+        public float coolRoofPaleDeltaC;
+        public float coolRoofDustyDeltaC;
+        public float coolPavementDeltaC;
+        public float treesDeltaC;
+        public float pocketParkDeltaC;
+        // Weak and strong end of each effect (app v1.4): cool roofs and pavements over the
+        // published -4 to -8 K per unit albedo, trees and parks from a spatial bootstrap.
+        public float dtsPerAlbedoWeak;
+        public float dtsPerAlbedoStrong;
+        public float coolRoofPaleDeltaCWeak, coolRoofPaleDeltaCStrong;
+        public float coolRoofDustyDeltaCWeak, coolRoofDustyDeltaCStrong;
+        public float coolPavementDeltaCWeak, coolPavementDeltaCStrong;
+        public float treesDeltaCWeak, treesDeltaCStrong;
+        public float pocketParkDeltaCWeak, pocketParkDeltaCStrong;
+        public bool HasRanges => dtsPerAlbedoWeak < 0f;
+        // Fitted coefficients vs sand (deg C per unit block fraction).
+        public float coefPaleRoof;
+        public float coefDustyRoof;
+        public float coefAsphalt;
+        public float coefVegetation;
+        public float coefShade;
+        public string attribution;
+        // The analysis's own figures with this model (the self-test checks the app matches them).
+        public float exposureBefore;
+        public float pctCoolRoofs;
+        public float pctStreetTrees;
+        public float pctCoolPavements;
+        public float pctPocketParks;
+        public int targetedBlocks;
+        public int targetedParks;        // 1: pocket parks are part of the targeted plan (open sand)
+        public string targetedMeasures;  // "cool roofs + street trees + ..."
+        public float targetedExposureAfter;
+        public float targetedPct;
+        public float targetedPctWeak;    // every effect at its weak end
+        public float targetedPctStrong;  // every effect at its strong end
+        public float targetedResidentsCooled;
+    }
+
+    [Serializable]
+    public class GrowthInfo
+    {
+        public int available;
+        public int firstYear;
+        public int lastYear;
+        public float builtFirstKm2;  // Building footprint area in the district, first year.
+        public float builtLastKm2;
+        public int newBlocks;
+        public int denserBlocks;
+        public float denserMin;      // Cover gain that makes a built-up block "denser".
+        public string source;
+    }
+
+    // Shares of the district's buildings by height source (export.py _height_shares).
+    [Serializable]
+    public class HeightSources
+    {
+        public float osmHeight;      // OSM height tag
+        public float osmLevels;      // OSM storeys x storey height
+        public float openBuildings;  // Google Open Buildings 2.5D estimate
+        public float ghsl;           // GHSL GHS-BUILT-H 2018, 100 m average (fallback)
+        public float lariac;         // LA County LARIAC 2020 survey (LiDAR roof height)
+        public float @default;       // the config default (5 storeys): no height data
+    }
+
+    [Serializable]
+    public class BuildingArrays
+    {
+        public int count;
+        public int[] vertexStart;
+        public int[] vertexCount;
+        public float[] heightM;
+        public int[] blockIndex;
+        public float[] xz;
+    }
+
+    [Serializable]
+    public class SourceInfo
+    {
+        public string satellite;     // e.g. "Landsat 9"
+        public string collection;    // Planetary Computer STAC collection id
+        public string use;           // What the analysis used it for
+        public string[] sceneIds;
+        public string firstDate;
+        public string lastDate;
+        public string previewQuery;  // Data API rendering parameters for the preview image
+        public string itemUrl;       // If set, verify by fetching this STAC item (DLR / EnMAP)
+    }
+
+    [Serializable]
+    public class FlyInInfo
+    {
+        public string collection;
+        public string item;
+        public string date;
+        public float[] bbox;         // [min_lon, min_lat, max_lon, max_lat]
+        public string query;         // Data API rendering parameters
+    }
+
+    // EnMAP result (analysis notebook 05): how much better hyperspectral spectra explain
+    // block surface heat than Sentinel-2, with our model features, spatial CV.
+    [Serializable]
+    public class HyperspectralInfo
+    {
+        public int available;
+        public string sceneId;
+        public string acquired;
+        public float r2Multispectral;
+        public float r2Hyperspectral;
+        // Spectra alone, same scene: EnMAP averaged into Sentinel-2's six bands vs the full spectrum.
+        public float r2SpectraS2Bands;
+        public float r2SpectraFull;
+        public string attribution;   // Required by the EnMAP licence on every derived output.
+    }
+
+    [Serializable]
+    public class ModelCoefficients
+    {
+        public float intercept;
+        public float vegFrac;
+        public float darkRoofFrac;
+        public float darkGroundFrac;
+        public float soilFrac;
+        public float roofFrac;
+        public float meanHeightM;
+        public float r2SpatialCv;
+        public float maeSpatialCv;
+        public int nBlocks;
+        // Surface temperature change per unit block area coated, by starting roof type.
+        public float coolRoofDarkDeltaC;
+        public float coolRoofPaleDeltaC;
+        public string coolRoofMethod;
+        // Per unit of block area converted (cool pavement: literature; pocket park: our model).
+        public float coolPavementDeltaC;
+        public float pocketParkDeltaC;
+        // Adoption caps: share of a block's dark ground (trees) / bare sand (parks) convertible.
+        public float treeMaxShare;
+        public float parkMaxShare;
+        // Heat exposure = residents x max(0, LST - heatReferenceC), in person-degrees.
+        public float heatReferenceC;
+        // The targeted plan's measures (config targeted_plan.measures): "cool_roofs",
+        // "street_trees", "cool_pavements", "pocket_parks". Empty in older exports.
+        public string[] planMeasures;
+    }
+}

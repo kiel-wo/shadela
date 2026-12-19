@@ -1,0 +1,24 @@
+{
+  "residents": 30713.279779999997,
+  "reference_c": 48.33135,
+  "exposure_person_degC": 20027.368029363093,
+  "cool_roofs_pct": -81.71573989772395,
+  "street_trees_pct": -50.27720965558808,
+  "cool_pavements_pct": -67.43821548159139,
+  "pocket_parks_pct": -0.6556244781085304,
+  "targeted_plan": {
+    "blocks": 225,
+    "share_blocks": 0.3328402366863905,
+    "exposure_before": 20027.368029363093,
+    "exposure_after": 3874.9287299634166,
+    "exposure_change_pct": -80.65183241111765,
+    "mean_lst_before": 48.765555576923084,
+    "mean_lst_after": 48.01946859025081,
+    "residents_cooled": 14253.8056,
+    "measures": [
+      "cool_roofs",
+      "street_trees",
+      "cool_pavements"
+    ]
+  }
+}

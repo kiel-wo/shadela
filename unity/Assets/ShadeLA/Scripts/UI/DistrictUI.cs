@@ -1,0 +1,1045 @@
+using System.Collections.Generic;
+using System.Linq;
+using TMPro;
+using UnityEngine;
+using UnityEngine.EventSystems;
+using UnityEngine.SceneManagement;
+using UnityEngine.UI;
+
+namespace ShadeLA
+{
+    // Behaviour for the district HUD built by HudBuilder (elements looked up by HudStyle names).
+    // Every number shown comes from district.json (analysis notebooks) or the live InterventionModel.
+    public class DistrictUI : MonoBehaviour
+    {
+        [SerializeField] DistrictView district;
+        [SerializeField] InterventionBrush brush;
+
+        // True while the mouse is over any HUD element; the brush and camera ignore input then.
+        public static bool PointerOverUI =>
+            EventSystem.current != null && EventSystem.current.IsPointerOverGameObject();
+
+        // True while a text field (the ASK box) has the keyboard: the key shortcuts stand down.
+        public static bool Typing
+        {
+            get
+            {
+                var sel = EventSystem.current != null ? EventSystem.current.currentSelectedGameObject : null;
+                return sel != null && sel.GetComponent<TMP_InputField>() != null;
+            }
+        }
+
+        readonly Dictionary<ViewMode, Button> _viewButtons = new Dictionary<ViewMode, Button>();
+        readonly Dictionary<Intervention, Button> _toolButtons = new Dictionary<Intervention, Button>();
+        readonly Dictionary<HeatPalette, Button> _paletteButtons = new Dictionary<HeatPalette, Button>();
+        TextMeshProUGUI _viewHint, _toolHint, _brushValue, _legendTitle, _legendMin, _legendMax;
+        TextMeshProUGUI _tooltipTitle, _tooltipBody, _exitLabel;
+        HudMotion _motion;
+
+        // KPI readouts: the number glides to its new value and the card glows green when a
+        // result improves (orange when it gets worse, e.g. while erasing).
+        class Readout
+        {
+            public TextMeshProUGUI value, sub;
+            public Image glow;
+            public float shown, target, flash;
+            public Color flashColor;
+        }
+        Readout _delta, _exposure, _residents;
+        TextMeshProUGUI _kpiTitle;   // the temperature card's title: AVG, or TREATED with a plan
+        float _beforeLst;
+        bool _kpisReady;
+        RawImage _legendRamp;
+        GameObject _legendScale, _legendSwatches, _riskKeys, _growthKeys, _confidenceKeys, _legendPalettes, _treatmentKeys;
+        RectTransform _tooltip, _canvas;
+        Texture2D _rampTex;
+        ViewMode _shownMode = (ViewMode)(-1);
+        HeatPalette _shownPalette = (HeatPalette)(-1);
+        MaterialSource _shownSource = (MaterialSource)(-1);
+
+        // EnMAP / Sentinel-2 switch (built at runtime from the colour-scheme row): which data the
+        // block materials and the cooling effects come from. Shown only where EnMAP exists.
+        public const string SourceRow = "LegendSource";
+        public const string SourceButtonPrefix = "SourceButton";
+        readonly Dictionary<MaterialSource, Button> _sourceButtons = new Dictionary<MaterialSource, Button>();
+        GameObject _legendSource;
+        Intervention _shownTool = (Intervention)(-1);
+
+        // Cool-roof coating switch (built at runtime like the source row): standard white 0.70 or a
+        // high-performance (radiative-cooling) paint at 0.90, as a sensitivity test.
+        public const string CoatingRow = "LegendCoating";
+        public const string CoatingButtonPrefix = "CoatingButton";
+        readonly Dictionary<RoofCoating, Button> _coatingButtons = new Dictionary<RoofCoating, Button>();
+        RoofCoating _shownCoating = (RoofCoating)(-1);
+
+        // Analysis maps popup
+        Button _figuresButton, _figurePrev, _figureNext, _undoButton;
+        GameObject _figurePopup;
+        RectTransform _figureCard;
+        RawImage _figureImage;
+        AspectRatioFitter _figureFit;
+        TextMeshProUGUI _figureTitle, _figureCount, _figureCaption, _figuresButtonLabel, _figureKeys;
+        List<AnalysisFigure> _figuresShown = new List<AnalysisFigure>();
+        int _figureIndex;
+
+        void Start()
+        {
+            _canvas = (RectTransform)transform;
+            foreach (ViewMode mode in System.Enum.GetValues(typeof(ViewMode)))
+            {
+                var b = Find<Button>(HudStyle.ViewButtonPrefix + mode);
+                _viewButtons[mode] = b;
+                b.onClick.AddListener(() => district.SetMode(mode));
+            }
+            // A district exported without growth data has no Growth view.
+            _viewButtons[ViewMode.Growth].gameObject.SetActive(district.Data.HasGrowth);
+            // An export without data-confidence labels has no Data confidence view (its row goes too).
+            _viewButtons[ViewMode.Confidence].transform.parent.gameObject.SetActive(district.Data.HasQuality);
+            foreach (Intervention tool in System.Enum.GetValues(typeof(Intervention)))
+            {
+                var b = Find<Button>(HudStyle.ToolButtonPrefix + tool);
+                _toolButtons[tool] = b;
+                b.onClick.AddListener(() => brush.Tool = tool);
+            }
+            foreach (HeatPalette palette in System.Enum.GetValues(typeof(HeatPalette)))
+            {
+                var b = Find<Button>(HudStyle.PaletteButtonPrefix + palette);
+                _paletteButtons[palette] = b;
+                b.onClick.AddListener(() => district.SetPalette(palette));
+            }
+            _figuresButton = Find<Button>(HudStyle.FiguresButton);
+            _figuresButtonLabel = _figuresButton.GetComponentInChildren<TextMeshProUGUI>();
+            _figuresButton.onClick.AddListener(OpenFigures);
+            _figurePopup = Find<RectTransform>(HudStyle.FigurePopup).gameObject;
+            _figureCard = Find<RectTransform>(HudStyle.FigureCard);
+            _figureImage = Find<RawImage>(HudStyle.FigureImage);
+            _figureFit = _figureImage.GetComponent<AspectRatioFitter>();
+            _figureTitle = Find<TextMeshProUGUI>(HudStyle.FigureTitle);
+            _figureCount = Find<TextMeshProUGUI>(HudStyle.FigureCount);
+            _figureCaption = Find<TextMeshProUGUI>(HudStyle.FigureCaption);
+            _figurePrev = Find<Button>(HudStyle.FigurePrev);
+            _figureNext = Find<Button>(HudStyle.FigureNext);
+            _figureKeys = Find<TextMeshProUGUI>(HudStyle.FigureKeys);
+            _figurePrev.onClick.AddListener(() => ShowFigure(_figureIndex - 1));
+            _figureNext.onClick.AddListener(() => ShowFigure(_figureIndex + 1));
+            Find<Button>(HudStyle.FigureClose).onClick.AddListener(CloseFigures);
+            _figurePopup.SetActive(false);
+            var globeButton = Find<Button>(HudStyle.GlobeButton);
+            // Exit sits right of GLOBE, styled like it; a second click within 3 s quits (QuitGuard).
+            var exitButton = Instantiate(globeButton, globeButton.transform.parent);
+            exitButton.name = HudStyle.ExitButton;
+            _exitLabel = exitButton.GetComponentInChildren<TextMeshProUGUI>();
+            _exitLabel.text = "EXIT";
+            exitButton.onClick.AddListener(() => QuitGuard.Press());
+            globeButton.onClick.AddListener(() => { QuitGuard.Disarm(); SceneManager.LoadScene(0); });
+            Find<Button>(HudStyle.ResetButton).onClick.AddListener(() => district.Model.ResetAll());
+            _undoButton = Find<Button>(HudStyle.UndoButton);
+            _undoButton.onClick.AddListener(() => district.Model.Undo());
+            var modelPanel = Find<RectTransform>(HudStyle.ModelPanel).gameObject;
+            var modelButton = Find<Button>(HudStyle.ModelButton);
+            modelButton.onClick.AddListener(() =>
+            {
+                modelPanel.SetActive(!modelPanel.activeSelf);
+                modelButton.GetComponentInChildren<TextMeshProUGUI>().text = modelPanel.activeSelf ? "[−]" : "[+]";
+            });
+            var slider = Find<Slider>(HudStyle.BrushSlider);
+            slider.SetValueWithoutNotify(brush.Radius);
+            slider.onValueChanged.AddListener(v => { brush.Radius = Mathf.RoundToInt(v); ShowBrush(); });
+
+            _viewHint = Find<TextMeshProUGUI>(HudStyle.ViewHint);
+            _toolHint = Find<TextMeshProUGUI>(HudStyle.ToolHint);
+            _brushValue = Find<TextMeshProUGUI>(HudStyle.BrushValue);
+            _delta = Kpi(HudStyle.KpiDelta);
+            _kpiTitle = FindIn<TextMeshProUGUI>(Find<RectTransform>(HudStyle.KpiDelta), "Title");
+            _exposure = Kpi(HudStyle.KpiExposure);
+            _residents = Kpi(HudStyle.KpiResidents);
+            _legendTitle = Find<TextMeshProUGUI>(HudStyle.LegendTitle);
+            _legendMin = Find<TextMeshProUGUI>(HudStyle.LegendMin);
+            _legendMax = Find<TextMeshProUGUI>(HudStyle.LegendMax);
+            _legendRamp = Find<RawImage>(HudStyle.LegendRamp);
+            _legendScale = Find<RectTransform>(HudStyle.LegendScale).gameObject;
+            _legendSwatches = Find<RectTransform>(HudStyle.LegendSwatches).gameObject;
+            _legendPalettes = Find<RectTransform>(HudStyle.LegendPalettes).gameObject;
+            BuildSourceRow();
+            BuildCoatingRow();
+            _tooltip =Find<RectTransform>(HudStyle.Tooltip);
+            _tooltipTitle = Find<TextMeshProUGUI>(HudStyle.TooltipTitle);
+            _tooltipBody = Find<TextMeshProUGUI>(HudStyle.TooltipBody);
+            _tooltipBody.richText = true;
+
+            _rampTex = new Texture2D(256, 1, TextureFormat.RGBA32, false) { wrapMode = TextureWrapMode.Clamp };
+            _legendRamp.texture = _rampTex;
+            BuildSwatches();
+            _riskKeys = BuildKeys("RiskKeys", _legendScale.transform.GetSiblingIndex() + 1,
+                                  ("No excess heat (at or below typical)", DistrictView.NoExcessHeat),
+                                  ("No residents", DistrictView.NoResidents));
+            _growthKeys = BuildKeys("GrowthKeys", _legendScale.transform.GetSiblingIndex() + 1,
+                                    district.GrowthLegend().ToArray());
+            _confidenceKeys = BuildKeys("ConfidenceKeys", _legendScale.transform.GetSiblingIndex() + 1,
+                                        district.ConfidenceLegend().ToArray());
+            // Key to the rings around painted blocks, in every view once something is painted.
+            _treatmentKeys = BuildKeys(HudStyle.TreatmentKeys, _legendPalettes.transform.GetSiblingIndex(),
+                TreatmentOverlay.Measures.Select(m => ("Ring: " + m.label.ToLowerInvariant(), m.color)).ToArray());
+            _treatmentKeys.SetActive(false);
+            Find<TextMeshProUGUI>(HudStyle.ModelText).text = ModelSummary();
+            var d = district.Data;
+            Find<TextMeshProUGUI>(HudStyle.Subtitle).text =
+                $"{d.CityName.ToUpperInvariant()} · {d.rows}×{d.cols} BLOCKS @ {d.blockSize:0} M · SUMMER 2023–25" +
+                $" · <color={d.TrustColor}>{d.TrustLabel}</color>";
+            // Top bar title names the district shown (built as "[ SHADELA // PACOIMA ]").
+            var title = FindIn<TextMeshProUGUI>(Find<RectTransform>(HudStyle.TopBar), "Title");
+            if (title != null) title.text = $"[ SHADELA <color=#4FD6FF>//</color> {d.name.ToUpperInvariant()} ]";
+            _motion = GetComponent<HudMotion>();
+            _motion.SetTicker(Ticker());
+
+            district.Model.Changed += RefreshKpis;
+            ShowBrush();
+            RefreshKpis();
+
+            // Plan results panel (built at runtime in the same style); P opens it too.
+            var controls = Find<TextMeshProUGUI>(HudStyle.Controls);
+            controls.text += "\n<color=#E6F1FF>P          </color>plan results panel";
+            controls.text += "\n<color=#E6F1FF>C          </color>roof coating: white / high-perf.";
+            controls.text += "\n<color=#E6F1FF>H         </color>hide / show all panels";
+            controls.text += "\n<color=#E6F1FF>B          </color>before / after view";
+            controls.text += "\n<color=#E6F1FF>T          </color>flip sides (flip view)";
+            var dash = gameObject.AddComponent<PlanDashboard>();
+            dash.Init(district, _legendTitle.font, _tooltipBody.font, Find<RectTransform>(HudStyle.KpiDelta));
+            // ASK: offline questions about the district, the plan and the app (rule-based, no AI model).
+            gameObject.AddComponent<AssistantPanel>().Init(district, dash, this, brush);
+            // Before/after: today or a saved plan beside the plan on screen (rows on the colour key).
+            gameObject.AddComponent<SwipeView>().Init(district, Find<RectTransform>(HudStyle.Legend), _tooltipBody.font,
+                                                      GetComponent<CanvasScaler>());
+            // Every panel folds to its title with [−] / [+]; H hides them all.
+            gameObject.AddComponent<PanelFolds>().Init(modelButton, modelPanel, _tooltipBody.font);
+            // (i) on the colour key: the shown layer's source, dates, resolution and known error.
+            gameObject.AddComponent<LayerInfo>().Init(district, modelButton, _tooltip, Find<RectTransform>(HudStyle.Legend));
+        }
+
+        void OnDestroy()
+        {
+            if (district != null && district.Model != null) district.Model.Changed -= RefreshKpis;
+        }
+
+        void Update()
+        {
+            _exitLabel.text = QuitGuard.Armed ? "<color=#FF8A3D>CONFIRM?</color>" : "EXIT";
+            if (district.Model.Source != _shownSource) ShowSource();
+            if (district.Model.Coating != _shownCoating) ShowCoating();
+            // Mode and tool can also change from code (e.g. the soak test), so poll them.
+            if (district.Mode != _shownMode || district.Palette != _shownPalette) ShowView(district.Mode);
+            if (brush.Tool != _shownTool) ShowTool(brush.Tool);
+            if (_figurePopup.activeSelf)
+            {
+                if (Input.GetKeyDown(KeyCode.Escape)) CloseFigures();
+                if (Input.GetKeyDown(KeyCode.RightArrow)) ShowFigure(_figureIndex + 1);
+                if (Input.GetKeyDown(KeyCode.LeftArrow)) ShowFigure(_figureIndex - 1);
+            }
+            else if (Typing) { }
+            else if (Input.GetKeyDown(KeyCode.C))
+                district.Model.Coating = district.Model.Coating == RoofCoating.Standard
+                    ? RoofCoating.HighPerformance : RoofCoating.Standard;
+            else if (Input.GetKeyDown(KeyCode.Z) &&
+                     (Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl) ||
+                      Input.GetKey(KeyCode.LeftCommand) || Input.GetKey(KeyCode.RightCommand)))
+                district.Model.Undo();
+            _undoButton.interactable = district.Model.CanUndo;
+            AnimateKpis();
+            UpdateTooltip();
+        }
+
+        // ---------- material source (EnMAP / Sentinel-2) ----------
+
+        void BuildSourceRow()
+        {
+            _legendSource = Instantiate(_legendPalettes, _legendPalettes.transform.parent);
+            _legendSource.name = SourceRow;
+            _legendSource.transform.SetSiblingIndex(_legendPalettes.transform.GetSiblingIndex());
+            var label = _legendSource.GetComponentsInChildren<TextMeshProUGUI>(true).First(t => t.name == "PaletteLabel");
+            label.text = "DATA";
+            var buttons = _legendSource.GetComponentsInChildren<Button>(true);
+            var sources = new[] { (MaterialSource.Enmap, "EnMAP"), (MaterialSource.Sentinel2, "Sentinel-2") };
+            for (int k = 0; k < buttons.Length; k++)
+            {
+                if (k >= sources.Length) { Destroy(buttons[k].gameObject); continue; }
+                var (source, text) = sources[k];
+                var b = buttons[k];
+                b.name = SourceButtonPrefix + source;
+                b.onClick.RemoveAllListeners();
+                b.onClick.AddListener(() => district.Model.Source = source);
+                b.GetComponentInChildren<TextMeshProUGUI>().text = text;
+                _sourceButtons[source] = b;
+            }
+            _legendSource.SetActive(district.Data.HasEnmap);
+        }
+
+        // ---------- cool-roof coating (standard / high-performance) ----------
+
+        void BuildCoatingRow()
+        {
+            var row = Instantiate(_legendPalettes, _legendPalettes.transform.parent);
+            row.name = CoatingRow;
+            row.transform.SetSiblingIndex(_legendPalettes.transform.GetSiblingIndex());
+            var label = row.GetComponentsInChildren<TextMeshProUGUI>(true).First(t => t.name == "PaletteLabel");
+            label.text = "ROOF COAT";
+            var buttons = row.GetComponentsInChildren<Button>(true);
+            var coatings = new[]
+            {
+                (RoofCoating.Standard, $"White {InterventionModel.StandardCoatingAlbedo:0.00}"),
+                (RoofCoating.HighPerformance, $"High-perf. {InterventionModel.HighPerformanceCoatingAlbedo:0.00}"),
+            };
+            for (int k = 0; k < buttons.Length; k++)
+            {
+                if (k >= coatings.Length) { Destroy(buttons[k].gameObject); continue; }
+                var (coating, text) = coatings[k];
+                var b = buttons[k];
+                b.name = CoatingButtonPrefix + coating;
+                b.onClick.RemoveAllListeners();
+                b.onClick.AddListener(() => district.Model.Coating = coating);
+                b.GetComponentInChildren<TextMeshProUGUI>().text = text;
+                _coatingButtons[coating] = b;
+            }
+        }
+
+        void ShowCoating()
+        {
+            _shownCoating = district.Model.Coating;
+            foreach (var kv in _coatingButtons) Highlight(kv.Value, kv.Key == _shownCoating);
+            ShowTool(brush.Tool);
+        }
+
+        // The source changed (button or code): every text and key that names materials follows.
+        void ShowSource()
+        {
+            _shownSource = district.Model.Source;
+            foreach (var kv in _sourceButtons) Highlight(kv.Value, kv.Key == _shownSource);
+            foreach (Transform row in _legendSwatches.transform) Destroy(row.gameObject);
+            _legendSwatches.transform.DetachChildren();
+            BuildSwatches();
+            Find<TextMeshProUGUI>(HudStyle.ModelText).text = ModelSummary();
+            _motion.SetTicker(Ticker());
+            ShowView(district.Mode);
+            ShowTool(brush.Tool);
+        }
+
+        // ---------- sidebar ----------
+
+        void ShowView(ViewMode mode)
+        {
+            _shownMode = mode;
+            _shownPalette = district.Palette;
+            foreach (var kv in _viewButtons) Highlight(kv.Value, kv.Key == mode);
+            foreach (var kv in _paletteButtons) Highlight(kv.Value, kv.Key == district.Palette);
+            var m = district.Data.model;
+            _viewHint.text = mode switch
+            {
+                ViewMode.Materials => district.Model.UsesEnmap
+                    ? $"What surfaces are made of, per 90 m block, from hyperspectral EnMAP ({district.Data.enmap.acquired}): " +
+                      $"every pixel unmixed into sand, pale roof, dusty roof, asphalt, vegetation and shade with our spectral library " +
+                      (district.Data.enmap.LibraryCheckedHere
+                          ? $"({district.Data.enmap.libraryPixels} pixels, each checked by eye)."
+                          : $"borrowed from another city ({district.Data.enmap.libraryPixels} pixels checked by eye there; not yet checked here).")
+                    : "What surfaces are made of, per 90 m block (Sentinel-2, summer 2023–25): dark vs pale roofs, asphalt, bare ground and greenery.",
+                ViewMode.Heat => "Land surface temperature per 90 m block: median of summer 2023–25 Landsat 8/9 scenes. Surface, not air, temperature.",
+                ViewMode.Growth => GrowthHint(),
+                ViewMode.Confidence => ConfidenceHint(district.Data),
+                _ => $"Heat exposure = residents × °C above {m.heatReferenceC:0.0} °C, the typical " +
+                     $"{district.Data.CityName} block. Residents: {district.Data.ResidentsName}.",
+            };
+            ShowLegend(mode);
+
+            int count = FiguresFor(mode).Count;
+            _figuresButton.gameObject.SetActive(count > 0);
+            _figuresButtonLabel.text = count == 1 ? "Analysis map for this view  ›" : $"Analysis maps for this view ({count})  ›";
+        }
+
+        // ---------- analysis maps ----------
+
+        // Every built-in city has its analysis maps in Resources/Districts/<key>/, drawn by
+        // analysis/report/city_figures.py and copied there by report/app_images.py.
+        AnalysisFigure[] _cityFigures;
+
+        // Maps drawn with both models come in twins, "<name>" (Sentinel-2) and "<name>_enmap"
+        // (v1.4): each shows only while the materials button is on its model.
+        List<AnalysisFigure> FiguresFor(ViewMode mode)
+        {
+            var all = _cityFigures ??= CityFigures(CityCatalog.Selected ?? CityCatalog.Home, district.Data);
+            bool enmap = district.Model.UsesEnmap;
+            var names = new HashSet<string>(all.Where(f => f.image != null).Select(f => f.image.name));
+            bool Shown(AnalysisFigure f)
+            {
+                string n = f.image.name;
+                if (n.EndsWith(EnmapSuffix)) return enmap;
+                return !(enmap && names.Contains(n + EnmapSuffix));
+            }
+            return all.Where(f => f.view == mode && f.image != null && Shown(f)).ToList();
+        }
+
+        public const string EnmapSuffix = "_enmap";
+
+        // The EnMAP model's model-fit and measures maps (report/enmap_figures.py), each placed
+        // right after its Sentinel-2 twin.
+        public static AnalysisFigure[] WithEnmapTwins(AnalysisFigure[] list, string key, DistrictData d)
+        {
+            if (!d.HasEnmap) return list;
+            var e = d.enmap;
+            Texture2D Img(string file) => Resources.Load<Texture2D>($"Districts/{key}/{file}");
+            string borrowed = e.LibraryCheckedHere ? $"its own library of {e.libraryPixels} pixels, each checked by eye"
+                                                   : $"another city's library ({e.libraryPixels} pixels checked by eye there, not yet here)";
+            var twins = new Dictionary<string, AnalysisFigure>
+            {
+                ["fig3_model_fit"] = new AnalysisFigure
+                {
+                    view = ViewMode.Heat, image = Img("fig3_model_fit_enmap"),
+                    title = "Heat model v2 (EnMAP): tested on areas it never saw",
+                    caption = "Measured vs predicted block temperature, with whole 1 km areas hidden while the model learned. " +
+                              "Inputs: EnMAP material fractions and three SWIR absorption depths, seen through Landsat's ~100 m " +
+                              $"thermal footprint, plus roof cover and building height. R² {e.r2Enmap:0.00} vs {e.r2Sentinel2:0.00} for the " +
+                              $"Sentinel-2 model on the same {e.modelBlocks:N0} blocks. Materials from {borrowed}. " +
+                              $"Contains modified EnMAP data © DLR [{e.acquired.Substring(0, 4)}].",
+                },
+                ["fig5_interventions"] = new AnalysisFigure
+                {
+                    view = ViewMode.Risk, image = Img("fig5_interventions_enmap"),
+                    title = "What each cooling measure would do (EnMAP model)",
+                    caption = $"Change in {d.name}'s heat exposure with the EnMAP model. Blue: each measure at full adoption in " +
+                              $"every block. Orange: {e.targetedMeasures} on only the riskiest third of blocks; the black line " +
+                              "runs from weak to strong evidence (every effect at the low and the high end of its range).",
+                },
+            };
+            var result = new List<AnalysisFigure>();
+            foreach (var f in list)
+            {
+                result.Add(f);
+                if (f.image != null && twins.TryGetValue(f.image.name, out var t) && t.image != null) result.Add(t);
+            }
+            return result.ToArray();
+        }
+
+        public static AnalysisFigure[] CityFigures(CityCatalog.City city, DistrictData d)
+        {
+            Texture2D Img(string file) => Resources.Load<Texture2D>($"Districts/{city.Key}/{file}");
+            AnalysisFigure F(ViewMode view, string file, string title, string caption) =>
+                new AnalysisFigure { view = view, image = Img(file), title = title, caption = caption };
+            string district = $"{d.name} from the analysis: (a) Sentinel-2 summer photo, (b) surface materials at 10 m, " +
+                              "(c) summer surface temperature per 90 m block, (d) heat risk: residents × °C above the " +
+                              "typical block. White blocks in (d) are cooler than typical.";
+            // With EnMAP (v1.4) the app's model is the EnMAP one; these two maps still show the
+            // first, Sentinel-2 model, and say so.
+            string s2 = d.HasEnmap ? " (first model, Sentinel-2 materials)" : "";
+            var list = new List<AnalysisFigure>
+            {
+                F(ViewMode.Materials, "fig2_district", $"{d.name}: photo, materials, heat and risk", district),
+                F(ViewMode.Heat, "fig1_study_area", $"{city.Name}: summer surface temperature",
+                  $"The model area around {d.name}. (a) Sentinel-2 summer photo; (b) Landsat summer surface temperature " +
+                  "per 90 m block, centred on the typical urban block. The box is the district shown in this app."),
+                F(ViewMode.Heat, "fig3_model_fit", $"Heat model{s2}: tested on areas it never saw",
+                  "Measured vs predicted block temperature, with whole 1 km areas hidden while the model learned " +
+                  "(spatial cross-validation). Good enough to compare cooling measures, not to predict one block exactly."),
+                F(ViewMode.Risk, "fig2_district", $"{d.name}: photo, materials, heat and risk", district),
+                F(ViewMode.Risk, "fig5_interventions", $"What each cooling measure would do{s2}",
+                  $"Change in {d.name}'s heat exposure. Blue: each measure at full adoption in every block. Orange: the " +
+                  $"targeted plan ({new InterventionModel(d).TargetedPlanName}) on only the riskiest third of blocks."),
+            };
+            var hs = d.hyperspectral;
+            if (hs != null && hs.available == 1)   // after the heat model
+                list.Insert(3, F(ViewMode.Heat, "fig4_hyperspectral", "Does hyperspectral data help?",
+                    $"How well each set of satellite bands explains block surface temperature, tested on hidden 1, 2 and 3 km " +
+                    (hs.r2SpectraFull > 0f
+                        ? $"areas: R² {hs.r2SpectraFull:0.00} with EnMAP's full spectrum vs {hs.r2SpectraS2Bands:0.00} for the same scene at Sentinel-2's bands. "
+                        : $"areas: R² {hs.r2Hyperspectral:0.00} with EnMAP vs {hs.r2Multispectral:0.00} with Sentinel-2 (our features + spectra). ") +
+                    $"One EnMAP scene, {hs.acquired}. {hs.attribution}."));
+            if (d.HasGrowth)
+                list.Add(F(ViewMode.Growth, "fig6_growth", $"Urban growth {d.growth.firstYear}–{d.growth.lastYear}",
+                    "From Google Open Buildings Temporal: (a) block classes, same colours as this view; (b) building " +
+                    "footprint area per year; (c) mean summer surface temperature of blocks built before, built since and still open."));
+            return WithEnmapTwins(list.Where(f => f.image != null).ToArray(), city.Key, d);
+        }
+
+        void OpenFigures()
+        {
+            _figuresShown = FiguresFor(district.Mode);
+            if (_figuresShown.Count == 0) return;
+            _figurePopup.SetActive(true);
+            _motion.PopIn(_figureCard, _figurePopup.GetComponent<CanvasGroup>());
+            ShowFigure(0);
+        }
+
+        void CloseFigures() => _figurePopup.SetActive(false);
+
+        void ShowFigure(int index)
+        {
+            if (_figuresShown.Count == 0) return;
+            _figureIndex = Mathf.Clamp(index, 0, _figuresShown.Count - 1);
+            var f = _figuresShown[_figureIndex];
+            _figureImage.texture = f.image;
+            _figureFit.aspectRatio = f.image.width / (float)f.image.height;   // keep the figure's shape
+            _figureTitle.text = f.title;
+            _figureCaption.text = f.caption;
+            _figureCount.text = $"{_figureIndex + 1} / {_figuresShown.Count}";
+            _figurePrev.interactable = _figureIndex > 0;
+            _figureNext.interactable = _figureIndex < _figuresShown.Count - 1;
+            // A single map has nowhere to page to: no Previous / Next, only how to close.
+            bool many = _figuresShown.Count > 1;
+            _figurePrev.gameObject.SetActive(many);
+            _figureNext.gameObject.SetActive(many);
+            _figureKeys.text = many ? "← → TO PAGE · ESC TO CLOSE" : "ESC TO CLOSE";
+        }
+
+        string GrowthHint()
+        {
+            var g = district.Data.growth;
+            if (g == null || g.available != 1) return "";
+            return $"Building cover per block, {g.firstYear} → {g.lastYear} (Google Open Buildings Temporal): " +
+                   $"{g.builtFirstKm2:0.00} → {g.builtLastKm2:0.00} km²; {g.newBlocks} new, {g.denserBlocks} denser blocks.";
+        }
+
+        void ShowTool(Intervention tool)
+        {
+            _shownTool = tool;
+            foreach (var kv in _toolButtons) Highlight(kv.Value, kv.Key == tool);
+            var m = district.Data.model;
+            var model = district.Model;
+            var e = district.Data.enmap;
+            // How to use it first, then what it does.
+            _toolHint.text = "<color=#E6F1FF>Drag over blocks to paint, right-drag to erase.</color> " + (model.UsesEnmap ? tool switch
+            {
+                Intervention.CoolRoof when model.Coating == RoofCoating.HighPerformance =>
+                    $"Coat every roof with high-performance paint (albedo {model.CoatingAlbedo:0.00}): {Minus(model.CoolRoofDarkDelta)} °C per unit of area on dusty roofs, " +
+                    $"{Minus(model.CoolRoofPaleDelta)} °C on pale roofs." + CoatingNote(model),
+                Intervention.CoolRoof =>
+                    $"Coat every roof in a block white. Roof materials from EnMAP; per unit of area coated: {Minus(model.CoolRoofDarkDelta)} °C on dusty roofs, " +
+                    $"{Minus(model.CoolRoofPaleDelta)} °C on pale roofs (albedo {e.albedoDustyRoof:0.00} and {e.albedoPaleRoof:0.00} measured from the spectra → {model.CoatingAlbedo:0.00}).",
+                Intervention.Trees =>
+                    $"Plant street trees on up to {model.TreeMaxShare:P0} of a block's asphalt: {Minus(e.treesDeltaC)} °C per unit of area planted (our EnMAP heat model).",
+                Intervention.CoolPavement =>
+                    $"Coat asphalt with reflective paint: {Minus(e.coolPavementDeltaC)} °C per unit of area coated (albedo {e.albedoAsphalt:0.00} measured by EnMAP → 0.40).",
+                _ =>
+                    $"Turn up to {model.ParkMaxShare:P0} of a block's bare sand into a small park: {Minus(e.pocketParkDeltaC)} °C per unit of area greened (our EnMAP heat model).",
+            } : tool switch
+            {
+                Intervention.CoolRoof =>
+                    $"Coat every roof in a block white. Per unit of area coated: {Minus(model.CoolRoofDarkDelta)} °C on dark roofs, {Minus(model.CoolRoofPaleDelta)} °C on pale roofs (published values, coating albedo {model.CoatingAlbedo:0.00})." +
+                    CoatingNote(model),
+                Intervention.Trees =>
+                    $"Plant street trees on up to {model.TreeMaxShare:P0} of a block's dark ground. Effect estimated from our own data.",
+                Intervention.CoolPavement =>
+                    $"Coat asphalt and dark paving with reflective paint: {Minus(m.coolPavementDeltaC)} °C per unit of area coated (published values, conservative).",
+                _ =>
+                    $"Turn up to {model.ParkMaxShare:P0} of a block's bare sand into a small park: {Minus(m.pocketParkDeltaC)} °C per unit of area greened (our own data).",
+            });
+        }
+
+        // Shown only with the high-performance coating: what the scenario assumes.
+        static string CoatingNote(InterventionModel model) =>
+            model.Coating == RoofCoating.HighPerformance
+                ? " <color=#FF8A3D>Sensitivity test:</color> assumes it stays at 0.90; dust and ageing lower it."
+                : "";
+
+        // How many blocks one dab covers away from the edges (1, 5, 13, 29, ...).
+        void ShowBrush()
+        {
+            var d = district.Data;
+            int n = brush.Footprint(d.rows / 2 * d.cols + d.cols / 2).Count;
+            _brushValue.text = n == 1 ? "1 block" : $"{n} blocks";
+        }
+
+        internal static void Highlight(Button b, bool selected)
+        {
+            b.targetGraphic.color = selected ? HudStyle.Accent : HudStyle.Button;
+            var label = b.GetComponentInChildren<TextMeshProUGUI>();
+            label.color = selected ? HudStyle.AccentText : HudStyle.Text;
+            // Tool sub-labels are dimmed with an alpha tag; on the orange fill dimmed dark text
+            // turned brown and unreadable, so a selected button shows it at full strength.
+            label.text = selected ? label.text.Replace("<alpha=#B0>", "<alpha=#FF>")
+                                  : label.text.Replace("<alpha=#FF>", "<alpha=#B0>");
+            label.fontStyle = FontStyles.UpperCase | (selected ? FontStyles.Bold : FontStyles.Normal);
+        }
+
+        // ---------- result cards ----------
+
+        void RefreshKpis()
+        {
+            var model = district.Model;
+            bool plan = Enumerable.Range(0, district.Data.BlockCount).Any(b =>
+                TreatmentOverlay.Measures.Any(m => model.Share(m.kind, b) >= 0.01f));
+            _treatmentKeys.SetActive(plan);
+            // Before -> after, so the change reads as real temperatures, not an abstract delta.
+            // With a plan: the blocks it treats (the district mean also counts every untreated
+            // block, so it moves far less; the plan panel shows it). Without: the district mean.
+            var treated = model.TreatedCooling();
+            int blocks = Enumerable.Range(0, district.Data.BlockCount).Count(model.IsValid);
+            float after;
+            if (treated.blocks > 0)
+            {
+                _beforeLst = treated.before;
+                after = treated.after;
+                _kpiTitle.text = "⌜ SURFACE TEMP · TREATED ⌝";
+                _delta.sub.text = $"{treated.blocks} {(treated.blocks == 1 ? "block" : "blocks")} · up to {Minus(treated.maxCooling)} °C";
+            }
+            else
+            {
+                _beforeLst = model.MeanLst(false);
+                after = model.MeanLst();
+                _kpiTitle.text = "⌜ SURFACE TEMP · AVG ⌝";
+                _delta.sub.text = $"today · mean of {blocks} blocks";
+            }
+            Retarget(_delta, after, lowerIsBetter: true);
+
+            float baseRisk = model.TotalExposure(false), nowRisk = model.TotalExposure();
+            float pct = baseRisk > 0f ? 100f * (nowRisk - baseRisk) / baseRisk : 0f;
+            string range = "";
+            if (plan && model.HasRanges && nowRisk < baseRisk - 0.5f)
+            {
+                var (weak, strong) = model.ExposureRange();
+                string r = PlanDashboard.RangeText(baseRisk, weak, strong);
+                if (r.Contains(" to ")) range = $" ({r.Replace("%", "")})";   // no range: just the figure
+            }
+            // With a range the card is full: "person·°C · −94% (−80 to −95)"; else "… vs today".
+            _exposure.sub.text = plan ? $"person·°C · {Minus(pct, "0")}%{(range.Length > 0 ? range : " vs today")}" : "person·°C · no plan yet";
+            Retarget(_exposure, nowRisk, lowerIsBetter: true);
+
+            _residents.sub.text = $"of {model.TotalResidents():N0} residents";
+            Retarget(_residents, model.ResidentsInCooledBlocks(), lowerIsBetter: false);
+            _kpisReady = true;
+        }
+
+        // New target for a readout; flash only on real changes after the first fill.
+        void Retarget(Readout r, float target, bool lowerIsBetter)
+        {
+            if (_kpisReady && Mathf.Abs(target - r.target) > 1e-4f)
+            {
+                bool better = lowerIsBetter ? target < r.target : target > r.target;
+                r.flash = 1f;
+                r.flashColor = better ? HudStyle.Good : HudStyle.Accent;
+            }
+            r.target = target;
+        }
+
+        // Numbers glide (count up on arrival), glows fade out.
+        void AnimateKpis()
+        {
+            float dt = Time.unscaledDeltaTime;
+            float k = 1f - Mathf.Exp(-dt * 7f);
+            foreach (var (r, eps) in new[] { (_delta, 0.005f), (_exposure, 0.5f), (_residents, 0.5f) })
+            {
+                r.shown = Mathf.Abs(r.target - r.shown) < eps ? r.target : Mathf.Lerp(r.shown, r.target, k);
+                r.flash = Mathf.Max(0f, r.flash - dt / 0.7f);
+                var c = r.flashColor;
+                c.a = 0.3f * r.flash * r.flash;
+                r.glow.color = c;
+            }
+            bool cooler = _delta.target < _beforeLst - 0.005f;
+            _delta.value.text = cooler ? $"{_beforeLst:0.0} → {_delta.shown:0.0} °C" : $"{_delta.shown:0.0} °C";
+            _delta.value.color = cooler ? HudStyle.Good : HudStyle.Text;
+            float baseRisk = district.Model.TotalExposure(false);
+            _exposure.value.text = $"{_exposure.shown:N0}";
+            _exposure.value.color = _exposure.target < baseRisk * 0.995f ? HudStyle.Good : HudStyle.Text;
+            _residents.value.text = $"{_residents.shown:N0}";
+            _residents.value.color = _residents.target > 0f ? HudStyle.Good : HudStyle.Text;
+        }
+
+        // Values shown in the KPI cards right now (the self-test checks they settle).
+        public (float delta, float exposure, float residents) ShownKpis => (_delta.shown, _exposure.shown, _residents.shown);
+
+        // Proper minus sign (U+2212) and an explicit plus for positive changes.
+        static string Minus(float v, string format = "0.0") =>
+            v < 0f ? "−" + (-v).ToString(format) : v > 0f ? "+" + v.ToString(format) : v.ToString(format);
+
+        Readout Kpi(string card)
+        {
+            var root = Find<RectTransform>(card);
+            var r = new Readout
+            {
+                value = FindIn<TextMeshProUGUI>(root, HudStyle.KpiValue),
+                sub = FindIn<TextMeshProUGUI>(root, HudStyle.KpiSub),
+                glow = FindIn<Image>(root, HudStyle.KpiFlash),
+            };
+            // Values shrink to fit the card rather than being cut off ("44.8 → 44.0 °C").
+            r.value.enableAutoSizing = true;
+            r.value.fontSizeMin = 16;
+            r.value.fontSizeMax = 30;
+            return r;
+        }
+
+        // ---------- legend ----------
+
+        void ShowLegend(ViewMode mode)
+        {
+            bool scale = mode == ViewMode.Heat || mode == ViewMode.Risk;
+            _legendScale.SetActive(scale);
+            _legendSwatches.SetActive(mode == ViewMode.Materials);
+            _riskKeys.SetActive(mode == ViewMode.Risk);
+            _growthKeys.SetActive(mode == ViewMode.Growth);
+            _confidenceKeys.SetActive(mode == ViewMode.Confidence);
+            _legendPalettes.SetActive(mode == ViewMode.Heat);
+            if (mode == ViewMode.Materials)
+            {
+                _legendTitle.text = "Surface materials (share per block)";
+                return;
+            }
+            if (mode == ViewMode.Confidence)
+            {
+                _legendTitle.text = "Data confidence (inputs per block)";
+                return;
+            }
+            if (mode == ViewMode.Growth)
+            {
+                var g = district.Data.growth;
+                _legendTitle.text = $"Urban growth {g.firstYear}–{g.lastYear}";
+                return;
+            }
+            var px = new Color[_rampTex.width];
+            for (int i = 0; i < px.Length; i++)
+            {
+                float t = i / (px.Length - 1f);
+                px[i] = mode == ViewMode.Heat
+                    ? district.HeatColor(Mathf.Lerp(district.HeatMin, district.HeatMax, t))
+                    : district.RiskColor(t * district.RiskMax);
+            }
+            _rampTex.SetPixels(px);
+            _rampTex.Apply(false);
+            if (mode == ViewMode.Heat)
+            {
+                _legendTitle.text = district.Palette == HeatPalette.Report
+                    ? $"Land surface temperature (grey = typical block, {district.Data.model.heatReferenceC:0.0} °C)"
+                    : "Land surface temperature";
+                _legendMin.text = $"{district.HeatMin:0} °C";
+                _legendMax.text = $"{district.HeatMax:0} °C";
+            }
+            else
+            {
+                _legendTitle.text = "Heat exposure (person·°C per block)";
+                _legendMin.text = "> 0";
+                _legendMax.text = $"{district.RiskMax:N0}+";
+            }
+        }
+
+        void BuildSwatches()
+        {
+            foreach (var (label, color) in district.MaterialLegend()) SwatchRow(_legendSwatches.transform, label, color);
+        }
+
+        // Extra legend rows next to the colour scale (heat-risk view: zero-risk / no-residents).
+        GameObject BuildKeys(string name, int siblingIndex, params (string label, Color color)[] keys)
+        {
+            var box = new GameObject(name, typeof(RectTransform), typeof(VerticalLayoutGroup));
+            box.transform.SetParent(_legendSwatches.transform.parent, false);
+            box.transform.SetSiblingIndex(siblingIndex);
+            var v = box.GetComponent<VerticalLayoutGroup>();
+            v.spacing = 4;
+            v.childControlWidth = v.childControlHeight = true;
+            v.childForceExpandHeight = false;
+            foreach (var (label, color) in keys) SwatchRow(box.transform, label, color);
+            return box;
+        }
+
+        void SwatchRow(Transform parent, string label, Color color)
+        {
+            var font = _legendTitle.font;
+            var row = new GameObject(label, typeof(RectTransform), typeof(HorizontalLayoutGroup), typeof(LayoutElement));
+            row.transform.SetParent(parent, false);
+            row.GetComponent<LayoutElement>().preferredHeight = 18;
+            var h = row.GetComponent<HorizontalLayoutGroup>();
+            h.spacing = 8;
+            h.childControlWidth = h.childControlHeight = true;
+            h.childForceExpandWidth = false;
+
+            var sw = new GameObject("Swatch", typeof(RectTransform), typeof(Image), typeof(LayoutElement));
+            sw.transform.SetParent(row.transform, false);
+            sw.GetComponent<Image>().color = color;
+            sw.GetComponent<Image>().raycastTarget = false;
+            var le = sw.GetComponent<LayoutElement>();
+            le.preferredWidth = le.minWidth = 14;
+
+            var text = new GameObject("Label", typeof(RectTransform), typeof(TextMeshProUGUI));
+            text.transform.SetParent(row.transform, false);
+            var t = text.GetComponent<TextMeshProUGUI>();
+            t.font = font;
+            t.fontSize = 12;
+            t.color = HudStyle.Muted;
+            t.text = label;
+            t.raycastTarget = false;
+            t.alignment = TextAlignmentOptions.MidlineLeft;
+        }
+
+        // ---------- hover card ----------
+
+        // A block chosen in the plan panel's riskiest list: outlined and its card kept open, next
+        // to the block, until another is chosen, Esc is pressed or the map is clicked.
+        int _pinned = -1;
+        public int PinnedBlock => _pinned;
+
+        public void PinBlock(int block)
+        {
+            _pinned = block;
+            FindFirstObjectByType<BlockHighlight>()?.Focus(block, float.PositiveInfinity);
+        }
+
+        public void Unpin()
+        {
+            if (_pinned < 0) return;
+            _pinned = -1;
+            FindFirstObjectByType<BlockHighlight>()?.ClearFocus();
+        }
+
+        void UpdateTooltip()
+        {
+            int h = brush.HoverBlock;
+            var model = district.Model;
+            bool hovering = h >= 0 && model.IsValid(h) && !PointerOverUI;
+            if (_pinned >= 0 && (Input.GetKeyDown(KeyCode.Escape) || (hovering && Input.GetMouseButtonDown(0)))) Unpin();
+            // While a block is pinned its card stays, whatever the mouse hovers.
+            bool pinnedCard = _pinned >= 0;
+            if (pinnedCard) h = _pinned;
+            bool show = hovering || pinnedCard;
+            if (_tooltip.gameObject.activeSelf != show) _tooltip.gameObject.SetActive(show);
+            if (!show) return;
+
+            var b = district.Data.blocks;
+            float t0 = model.BaselineLst(h), t1 = model.Lst(h);
+            float e0 = model.Exposure(h, false), e1 = model.Exposure(h);
+            string temp = $"{t0:0.0} °C";
+            if (t1 < t0 - 0.01f)
+            {
+                temp = $"{t0:0.0} °C → <color=#4CD08A>{t1:0.0} °C</color>";
+                if (model.HasRanges)   // every effect weak – strong
+                {
+                    var (dw, ds) = model.DeltaRange(h);
+                    if (Mathf.Abs(dw - ds) >= 0.05f) temp += $" <color=#8FA3BF>({t0 + dw:0.0}–{t0 + ds:0.0})</color>";
+                }
+            }
+            string expo = e1 < e0 - 0.5f ? $"{e0:N0} → <color=#4CD08A>{e1:N0}</color>" : $"{e0:N0}";
+            _tooltipTitle.text = $"⌜ BLOCK {h:0000} ⌝   R{h / district.Data.cols:00} · C{h % district.Data.cols:00}";
+            _tooltipBody.text =
+                $"Surface temperature  <color=#E8EEF6>{temp}</color>\n" +
+                CompareText(h) + "\n" +
+                $"Residents <color=#E8EEF6>{model.Residents(h):N0}</color>  ·  heat exposure <color=#E8EEF6>{expo}</color> person·°C\n" +
+                (model.UsesEnmap
+                    ? $"EnMAP: {b.enmapPaleRoof[h]:P0} pale roof, {b.enmapDustyRoof[h]:P0} dusty roof, {b.enmapAsphalt[h]:P0} asphalt\n" +
+                      $"{b.enmapSand[h]:P0} sand, {b.enmapVegetation[h]:P0} green, {b.enmapShade[h]:P0} shade · roofs mapped {b.roofFrac[h]:P0}"
+                    : $"Roofs: {b.darkRoofFrac[h]:P0} dark, {b.paleRoofFrac[h]:P0} pale of block area\n" +
+                      $"Ground: {b.darkGroundFrac[h]:P0} dark, {b.soilFrac[h]:P0} sand, {b.vegFrac[h]:P0} green");
+            if (district.Data.HasGrowth && b.builtFirst[h] >= 0f && b.builtLast[h] >= 0f)
+                _tooltipBody.text += $"\nBuilding cover {district.Data.growth.firstYear} → {district.Data.growth.lastYear}: " +
+                                     $"{b.builtFirst[h]:P0} → {b.builtLast[h]:P0}";
+            string trust = ConfidenceText(district.Data, h);
+            if (trust.Length > 0) _tooltipBody.text += "\n" + trust;
+            string note = TreatNote(model, district.Data, h);
+            if (note.Length > 0) _tooltipBody.text += "\n" + note;
+            _tooltipBody.text += "\n<size=90%><color=#8FA3BF>Surface, not air, temperature (summer median). " +
+                                 "Typical block = median of the area's urban blocks; % = of the blocks in this district.</color></size>";
+
+            if (pinnedCard) _tooltipTitle.text += "   <color=#FF8A3D>PINNED · ESC</color>";
+
+            // Follow the mouse (or sit next to the pinned block), flipping sides near the screen edges.
+            Vector2 anchor = Input.mousePosition;
+            if (pinnedCard && Camera.main != null)
+                anchor = Camera.main.WorldToScreenPoint(district.Data.BlockCentre(h));
+            RectTransformUtility.ScreenPointToLocalPointInRectangle(_canvas, anchor, null, out var local);
+            var size = _canvas.rect.size;
+            var pos = local + size / 2f + new Vector2(18f, -18f);
+            LayoutRebuilder.ForceRebuildLayoutImmediate(_tooltip);
+            var tip = _tooltip.rect.size;
+            if (pos.x + tip.x > size.x - 8f) pos.x -= tip.x + 36f;
+            if (pos.y - tip.y < 8f) pos.y += tip.y + 36f;
+            _tooltip.anchoredPosition = pos;
+        }
+
+        // Block vs the typical block (the heat-exposure reference: median surface temperature of the
+        // area's urban blocks) and its rank among this district's blocks, so 46 °C reads as hot or
+        // not at a glance. With a plan painted, the treated difference follows the arrow.
+        float[] _districtLst;
+        DistrictData _districtLstFor;
+        public string CompareText(int h)
+        {
+            var d = district.Data;
+            var model = district.Model;
+            if (_districtLstFor != d)
+            {
+                _districtLst = Enumerable.Range(0, d.BlockCount).Where(model.IsValid).Select(model.BaselineLst).ToArray();
+                _districtLstFor = d;
+            }
+            float r = d.model.heatReferenceC, t0 = model.BaselineLst(h), t1 = model.Lst(h);
+            static string Diff(float x) =>
+                $"<color={(x > 0.5f ? "#FF8A3D" : x < -0.5f ? "#6FC3FF" : "#E8EEF6")}>{x:+0.0;−0.0;0.0} °C</color>";
+            string diff = Diff(t0 - r);
+            if (t1 < t0 - 0.01f) diff += " → " + Diff(t1 - r);
+            int n = _districtLst.Length, hotter = _districtLst.Count(v => v < t0), cooler = _districtLst.Count(v => v > t0);
+            string rank = hotter >= cooler
+                ? $"hotter than {hotter * 100 / n} %"
+                : $"cooler than {cooler * 100 / n} %";
+            return $"{diff} vs typical block {r:0.0} °C  ·  {rank}";
+        }
+
+        // A block the four measures can hardly change (under 5% of it is roofs, asphalt or the park
+        // share of sand): say so, and name the likely cause when people live there but no roofs
+        // are mapped, so a tiny effect is explained before anyone asks.
+        public static string TreatNote(InterventionModel model, DistrictData d, int block)
+        {
+            if (!model.IsValid(block)) return "";
+            float treatable = model.TreatableShare(block);
+            if (treatable >= 0.05f) return "";
+            string cause = d.blocks.roofFrac[block] <= 0f && model.Residents(block) >= 1f
+                ? "No roofs mapped, though residents live here (likely an OpenStreetMap gap). "
+                : "Mostly pale paving and greenery, which these measures do not change. ";
+            return $"<color=#FFB84D>Little to treat: {cause}The measures can change at most {treatable:P0} of this block.</color>";
+        }
+
+        // ---------- data confidence ----------
+
+        public static readonly string[] ConfidenceNames = { "LOW", "MEDIUM", "HIGH" };
+        static readonly string[] ConfidenceHex = { "#E6544A", "#F2B84A", "#5EA6DB" };
+        static readonly string[] ConfidenceCause = { "footprints missing", "heights estimated", "residents estimated" };
+
+        // Two card lines: the block's label (and the check that set it), then where each input
+        // comes from. Empty for an export without labels.
+        public static string ConfidenceText(DistrictData d, int block)
+        {
+            if (!d.HasQuality || block < 0 || block >= d.BlockCount) return "";
+            var b = d.blocks;
+            int c = Mathf.Clamp(b.confidence[block], 0, 2), why = b.confidenceReason[block];
+            string head = $"Data confidence  <color={ConfidenceHex[c]}>{ConfidenceNames[c]}</color>" +
+                          (c < 2 && why >= 0 && why < 3 ? $"  ·  {ConfidenceCause[why]}" : "");
+            float fc = b.footprintCompleteness[block];
+            string footprints = fc < 0f ? "little built-up area"
+                : d.FootprintsSurveyed ? $"surveyed ({d.dataQuality.footprintSurvey})"
+                : $"{fc:P0} of built-up area mapped";
+            float filled = b.footprintFilledShare != null && b.footprintFilledShare.Length == d.BlockCount
+                ? b.footprintFilledShare[block] : 0f;
+            if (filled >= 0.005f) footprints += $" ({filled:P0} from Google / Microsoft outlines)";
+            float hm = b.heightMeasuredShare[block], hg = b.heightGhslShare[block];
+            string heights;
+            if (hm < 0f) heights = "no buildings";
+            else
+            {
+                var parts = new List<string> { $"{hm:P0} measured" };
+                if (hg >= 0.005f) parts.Add($"{hg:P0} GHSL 100 m");
+                float guessed = 1f - hm - Mathf.Max(0f, hg);
+                if (guessed >= 0.005f) parts.Add($"{guessed:P0} default");
+                heights = string.Join(", ", parts);
+            }
+            string residents = d.ResidentsName;
+            return head + $"\n<size=90%>Footprints {footprints} · heights {heights} · residents {residents}</size>";
+        }
+
+        public static string ConfidenceHint(DistrictData d)
+        {
+            if (!d.HasQuality) return "";
+            var q = d.dataQuality;
+            string reference = string.IsNullOrEmpty(q.footprintReference) ? "satellite built-up area" : q.footprintReference;
+            string footprints = d.FootprintsSurveyed
+                ? $"footprints from a complete survey ({q.footprintSurvey}, checked against Overture Maps)"
+                : $"{d.FootprintsName} footprints vs the built-up area seen from space ({reference})";
+            return $"How far each block's numbers can be trusted, from its inputs: {footprints}, measured building " +
+                   $"heights, and the residents layer. " +
+                   (q.footprintsFilled > 0f ? $"{q.footprintsFilled:P0} of buildings fill OpenStreetMap gaps with Google / Microsoft outlines. " : "") +
+                   $"Low means " +
+                   $"under {q.footprintMedium:P0} of buildings mapped or heights mostly guessed. In this district: " +
+                   $"{q.high:P0} high, {q.medium:P0} medium, {q.low:P0} low.";
+        }
+
+        // ---------- texts from district.json ----------
+
+        string ModelSummary()
+        {
+            var d = district.Data;
+            var m = d.model;
+            string text;
+            if (district.Model.UsesEnmap)
+            {
+                var e = d.enmap;
+                string lib = e.LibraryCheckedHere
+                    ? $"{e.libraryPixels} library pixels checked by eye"
+                    : $"another city's library ({e.libraryPixels} pixels checked by eye there, not yet here)";
+                string v2 = e.modelVersion >= 2
+                    ? $" plus three SWIR band depths, seen through Landsat's {e.footprintFwhmM:0} m thermal footprint"
+                    : "";
+                int n = e.modelBlocks > 0 ? e.modelBlocks : m.nBlocks;
+                text = $"Block-level (90 m) land surface temperature. Materials: EnMAP ({e.acquired}), unmixed with {lib}. " +
+                       $"Heat model on EnMAP fractions{v2}: spatial cross-validated R² {e.r2Enmap:0.00} " +
+                       $"(Sentinel-2 shares: {e.r2Sentinel2:0.00}), error ±{e.maeEnmap:0.0} °C, same {n:N0} urban blocks.";
+            }
+            else
+                text = $"Block-level (90 m) land surface temperature. Heat model: spatial cross-validated R² {m.r2SpatialCv:0.00}, " +
+                       $"error ±{m.maeSpatialCv:0.0} °C, {m.nBlocks:N0} urban blocks.";
+            text = d.TrustLine + "\n" + text;
+            var h = d.hyperspectral;
+            if (h != null && h.available == 1)
+                text += h.r2SpectraFull > 0f
+                    ? $"\nHyperspectral EnMAP ({h.acquired}): the full spectrum explains heat at R² {h.r2SpectraFull:0.00} vs {h.r2SpectraS2Bands:0.00} for the same scene at Sentinel-2's bands."
+                    : $"\nHyperspectral EnMAP ({h.acquired}) explains heat at R² {h.r2Hyperspectral:0.00} vs {h.r2Multispectral:0.00} with Sentinel-2.";
+            // Satellites measure surfaces, not air; give the air effect only as a cited city-wide range.
+            text += "\n<b>Surface ≠ air temperature.</b> Studies suggest city-wide cool roofs lower air temperature by " +
+                    "~0.1–0.33 °C per +0.1 roof albedo (Santamouris 2014, cited in Wang et al. 2020); the effect on air " +
+                    "is smaller than on surfaces and spreads beyond the district.";
+            return text;
+        }
+
+        // The scrolling "downlink" along the bottom: every scene set the analysis used, the model's
+        // skill, then the required credits.
+        string Ticker()
+        {
+            var d = district.Data;
+            var parts = new List<string>();
+            foreach (var src in d.sources ?? new SourceInfo[0])
+            {
+                int n = src.sceneIds?.Length ?? 0;
+                string dates = src.firstDate == src.lastDate ? src.firstDate : $"{src.firstDate} → {src.lastDate}";
+                parts.Add($"<color=#4FD6FF>></color> {src.satellite.ToUpperInvariant()} · {n} {(n == 1 ? "SCENE" : "SCENES")} · {dates} · {src.use.ToUpperInvariant()}");
+            }
+            var m = d.model;
+            if (district.Model.UsesEnmap)
+                parts.Add($"<color=#4FD6FF>></color> HEAT MODEL · ENMAP MATERIAL FRACTIONS · R² {d.enmap.r2Enmap:0.00} SPATIAL CV (SENTINEL-2 {d.enmap.r2Sentinel2:0.00}) · ±{d.enmap.maeEnmap:0.0} °C · {(d.enmap.modelBlocks > 0 ? d.enmap.modelBlocks : m.nBlocks):N0} BLOCKS");
+            else
+                parts.Add($"<color=#4FD6FF>></color> HEAT MODEL · R² {m.r2SpatialCv:0.00} SPATIAL CV · ±{m.maeSpatialCv:0.0} °C · {m.nBlocks:N0} BLOCKS");
+            parts.Add($"<color=#4FD6FF>></color> {d.ResidentsName.ToUpperInvariant()} · {district.Model.TotalResidents():N0} RESIDENTS IN THIS DISTRICT");
+            if (d.HasQuality)
+                parts.Add($"<color=#4FD6FF>></color> DATA CONFIDENCE · {d.dataQuality.high:P0} HIGH · {d.dataQuality.medium:P0} MEDIUM · {d.dataQuality.low:P0} LOW");
+            parts.Add($"<color=#4FD6FF>></color> CREDITS · {Credits()}");
+            return string.Join("      ", parts);
+        }
+
+        string Credits()
+        {
+            var parts = new List<string>
+            {
+                "Landsat 8/9 surface temperature: USGS",
+                "Contains modified Copernicus Sentinel data [2023–2025]",
+            };
+            var h = district.Data.hyperspectral;
+            if (h != null && h.available == 1) parts.Add(h.attribution);
+            parts.Add(district.Data.ResidentsCredit);
+            var hs = district.Data.heightSources;
+            if (district.Data.HasHeightSources && hs.ghsl > 0f || district.Data.HasQuality &&
+                (district.Data.dataQuality.footprintReference ?? "").StartsWith("GHSL"))
+                parts.Add("GHSL built-up height and surface R2023A, European Commission JRC (CC BY 4.0)");
+            if (district.Data.HasQuality && district.Data.dataQuality.footprintsFilled > 0f)
+                parts.Add("Footprints where OSM has none: Overture Maps (Google Open Buildings, Microsoft ML Buildings; ODbL)");
+            bool openBuildings = !district.Data.HasHeightSources || hs.openBuildings > 0f || district.Data.HasGrowth;
+            if (district.Data.BuildingsFromLariac)
+                parts.Add("Buildings: LA County LARIAC 2020 building outlines and LiDAR heights (LA County Enterprise GIS)");
+            else parts.Add(openBuildings
+                ? "Buildings and growth: © OpenStreetMap contributors, Google Open Buildings 2.5D Temporal (CC BY 4.0)"
+                : "Buildings: © OpenStreetMap contributors (heights from OSM tags, else 5 storeys)");
+            parts.Add("Data access: Microsoft Planetary Computer, DLR EOC Geoservice");
+            return string.Join("  ·  ", parts);
+        }
+
+        // ---------- lookup ----------
+
+        T Find<T>(string name) where T : Component => FindIn<T>(transform, name);
+
+        static T FindIn<T>(Transform root, string name) where T : Component
+        {
+            foreach (var t in root.GetComponentsInChildren<Transform>(true))
+                if (t.name == name)
+                {
+                    var c = t.GetComponent<T>();
+                    if (c != null) return c;
+                }
+            Debug.LogError($"HUD element '{name}' ({typeof(T).Name}) not found; rebuild the scene with ShadeLA/Setup.");
+            return null;
+        }
+    }
+}

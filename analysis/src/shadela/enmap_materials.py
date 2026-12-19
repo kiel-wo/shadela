@@ -1,0 +1,447 @@
+"""EnMAP material fractions and the EnMAP heat model, for the app.
+
+The confirmed spectral library (docs/spectral_library, checked by eye on 19 Nov 2026) unmixes
+each 30 m EnMAP pixel into sand, pale roof, dusty roof, asphalt, vegetation and shade (FCLS);
+the fractions are averaged over each 90 m display block. The heat model is the one
+make_unmixing.py fitted and tested (docs/spectral_library/unmixing: same 2,538 blocks and
+spatial folds as the PoC), read from its published coefficients rather than refitted here, so
+the app and the documented result are the same model.
+
+How the four measures use the fractions (all deltas are surface temperature per unit block area):
+  cool roofs      footprint roofs coated to albedo 0.70: dTs/d(albedo) x (0.70 - albedo), split
+                  into pale and dusty roof by EnMAP, each with its albedo MEASURED from its
+                  library spectrum (treatable_areas: footprints say where roofs are)
+  cool pavements  asphalt on the ground coated to albedo 0.40, asphalt's measured albedo
+  street trees    asphalt -> vegetation, from the fitted model (vegetation minus asphalt)
+  pocket parks    sand -> vegetation, from the fitted model (sand is the reference: vegetation)
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import xarray as xr
+
+from shadela import enmap
+from shadela import library as lib
+from shadela import separability as sep
+from shadela.config import Config
+
+SHADE = "Shade"
+# Library class -> block column in the analysis / array name in district.json.
+COLUMNS = {
+    lib.SAND: ("enmap_sand", "enmapSand"),
+    lib.PALE_ROOF: ("enmap_pale_roof", "enmapPaleRoof"),
+    lib.DUSTY_ROOF: ("enmap_dusty_roof", "enmapDustyRoof"),
+    lib.ASPHALT: ("enmap_asphalt", "enmapAsphalt"),
+    lib.VEGETATION: ("enmap_vegetation", "enmapVegetation"),
+    SHADE: ("enmap_shade", "enmapShade"),
+}
+SUN_K = 5778.0  # Blackbody temperature of the sun: shape of the solar spectrum for weighting.
+
+
+def broadband_albedo(spectrum: pd.Series) -> float:
+    """Solar-weighted mean reflectance over the library's wavelengths (nm).
+
+    An approximation of broadband albedo: the sun's spectrum is taken as a 5778 K blackbody
+    (no atmosphere), and the water-vapour windows dropped by preprocessing are left out.
+    """
+    wl = np.asarray(spectrum.index, dtype=float)
+    lam = wl * 1e-9
+    h, c, k = 6.626e-34, 2.998e8, 1.381e-23
+    weight = 1.0 / (lam**5 * np.expm1(h * c / (lam * k * SUN_K))) * np.gradient(wl)
+    return float((spectrum.to_numpy() * weight).sum() / weight.sum())
+
+
+def confirmed_library(refl: xr.DataArray, library_dir: Path) -> tuple[pd.DataFrame, int]:
+    """Library spectra (wavelength x class, plus shade) from the pixels a person confirmed,
+    and how many pixels that is."""
+    picks = pd.read_csv(library_dir / "candidates.csv", index_col="id")
+    checked = lib.read_sheet(library_dir / "candidates.xlsx", picks, column=lib.PERSON_COLUMN)
+    if not checked.accepted.any():
+        raise ValueError("No confirmed library pixels: column F of candidates.xlsx is empty.")
+    return lib.library_from_sheet(refl, checked), int(checked.accepted.sum())
+
+
+def block_fractions(refl: xr.DataArray, endmembers: pd.DataFrame, blocks: pd.DataFrame,
+                    block_size: float) -> pd.DataFrame:
+    """Mean FCLS fraction per block (columns from COLUMNS), NaN where the scene has no data.
+
+    Only the pixels under the given blocks are unmixed. Blocks are 3 x 3 EnMAP pixels.
+    """
+    half = block_size / 2
+    sub = refl.sel(x=slice(blocks.x.min() - half, blocks.x.max() + half),
+                   y=slice(blocks.y.max() + half, blocks.y.min() - half))
+    frac, _ = lib.fcls(sub, endmembers)
+    factor = int(round(block_size / abs(float(refl.x[1] - refl.x[0]))))
+    values = sep.block_spectra(frac.rename(endmember="feature"), factor, blocks)
+    names = list(frac.endmember.values)
+    return pd.DataFrame(values, columns=[COLUMNS[n][0] for n in names], index=blocks.index)
+
+
+# ---- Heat model v2 (app v1.4; tested in course check row 72) --------------------------------
+# On top of the fractions and the two building features:
+#   band depths  the three SWIR absorptions in library.ABSORPTIONS (1730 / 2310 / 2340 nm), a
+#                block's mineral and bitumen signal that the six fractions average away
+#   footprint    fraction and depth maps smoothed to Landsat's thermal footprint (Gaussian, FWHM
+#                100 m) before the block average: a block's temperature is measured through a
+#                ~100 m blur, so its predictors are seen through the same blur
+# Both raised the held-out R2 at 1, 2 and 3 km in every city tested; a whole-
+# pixel EnMAP-to-Sentinel-2 shift (option A) lowered it and is not used. The band depths are held
+# fixed in a plan: the measures change the fractions; cool coatings use the published albedo
+# effect, not the depths.
+FOOTPRINT_FWHM_M = 100.0
+DEPTHS = list(lib.ABSORPTIONS)
+BUILDING_FEATURES = ["roof_frac", "mean_height_m"]
+TILES_M = (1000, 2000, 3000)
+# Ranges (app v1.4): each cooling effect gets a weak and a strong value, and the app shows a plan
+# from "every effect weak" to "every effect strong".
+#   cool roofs, cool pavements  dTs per unit albedo over its published range, -4 to -8 K (Wang,
+#                               Huang & Li 2020); the central value is -8, the top of that range
+#   street trees, pocket parks  5th and 95th percentile of the fitted effect when the model is
+#                               refitted on 1 km tiles resampled with replacement (bootstrap)
+DTS_RANGE_DEFAULT = (-4.0, -8.0)  # (weak, strong)
+BOOTSTRAP_DRAWS = 500
+BOOTSTRAP_SEED = 20261206
+
+
+def _nan_blur(a: np.ndarray, sigma_px: float) -> np.ndarray:
+    """Gaussian smoothing that ignores NaN pixels; NaN stays NaN."""
+    from scipy import ndimage
+
+    ok = np.isfinite(a)
+    num = ndimage.gaussian_filter(np.where(ok, a, 0.0), sigma_px, mode="nearest")
+    den = ndimage.gaussian_filter(ok.astype(float), sigma_px, mode="nearest")
+    return np.where(ok, num / np.maximum(den, 1e-9), np.nan)
+
+
+def model_features(refl: xr.DataArray, endmembers: pd.DataFrame, blocks: pd.DataFrame,
+                   block_size: float) -> pd.DataFrame:
+    """Per block: FCLS fractions ("enmap: <class>") and band depths, both seen through the thermal
+    footprint, for the heat model. Only the pixels under the blocks are unmixed."""
+    half = block_size / 2
+    sub = refl.sel(x=slice(blocks.x.min() - half, blocks.x.max() + half),
+                   y=slice(blocks.y.max() + half, blocks.y.min() - half))
+    frac, _ = lib.fcls(sub, endmembers)
+    maps = {f"enmap: {n}": frac.sel(endmember=n).values for n in frac.endmember.values}
+    maps |= {k: lib.band_depth(sub, *v) for k, v in lib.ABSORPTIONS.items()}
+    res = abs(float(refl.x[1] - refl.x[0]))
+    sigma = FOOTPRINT_FWHM_M / 2.355 / res
+    names = list(maps)
+    stack = xr.DataArray(np.stack([_nan_blur(maps[n], sigma) for n in names]),
+                         dims=("feature", "y", "x"), coords={"y": sub.y, "x": sub.x})
+    factor = int(round(block_size / res))
+    return pd.DataFrame(sep.block_spectra(stack, factor, blocks), columns=names,
+                        index=blocks.index)
+
+
+def _ols_cv(x: np.ndarray, y: np.ndarray, groups: np.ndarray, folds: int) -> tuple[float, float]:
+    from sklearn.linear_model import LinearRegression
+    from sklearn.metrics import mean_absolute_error, r2_score
+    from sklearn.model_selection import GroupKFold
+
+    pred = np.empty_like(y)
+    for tr, te in GroupKFold(n_splits=folds).split(x, y, groups):
+        pred[te] = LinearRegression().fit(x[tr], y[tr]).predict(x[te])
+    return float(r2_score(y, pred)), float(mean_absolute_error(y, pred))
+
+
+def fit_heat_model(cfg: Config, refl: xr.DataArray, endmembers: pd.DataFrame,
+                   train: pd.DataFrame) -> dict:
+    """Heat model v2 on the training blocks: coefficients and held-out scores.
+
+    Scores are spatial CV (GroupKFold on 1, 2 and 3 km tiles), all on the same blocks: v2, the
+    v1 model it replaces (fractions + buildings, no footprint, no depths) and the Sentinel-2 PoC
+    model. Coefficients: fractions vs sand (deg C per unit block fraction), buildings, depths.
+    """
+    from sklearn.linear_model import LinearRegression
+
+    from shadela.model import FEATURES, spatial_groups
+
+    train = train.reset_index(drop=True)
+    v2 = model_features(refl, endmembers, train, cfg.block_size)
+    v1 = block_fractions(refl, endmembers, train, cfg.block_size).add_prefix("v1 ")
+    feats = pd.concat([train, v2, v1], axis=1)
+    classes = [n for n in endmembers.columns if n != lib.SAND]
+    sets = {
+        "v2": [f"enmap: {n}" for n in classes] + BUILDING_FEATURES + DEPTHS,
+        "v1": [f"v1 {COLUMNS[n][0]}" for n in classes] + BUILDING_FEATURES,
+        "sentinel2": FEATURES,
+    }
+    ok = feats[[c for cols in sets.values() for c in cols] + ["lst_c"]].notna().all(axis=1)
+    feats = feats[ok].reset_index(drop=True)
+    y = feats.lst_c.to_numpy()
+    scores = {name: {t: _ols_cv(feats[cols].to_numpy(), y, spatial_groups(feats, t),
+                                cfg["cv_folds"]) for t in TILES_M}
+              for name, cols in sets.items()}
+    x = feats[sets["v2"]].to_numpy()
+    model = LinearRegression().fit(x, y)
+    names = [c.removeprefix("enmap: ") for c in sets["v2"]]
+    coef = {n: float(v) for n, v in zip(names, model.coef_, strict=True)}
+    # Spatial bootstrap: refit on 1 km tiles drawn with replacement.
+    rng = np.random.default_rng(BOOTSTRAP_SEED)
+    groups = spatial_groups(feats, 1000)
+    tiles = np.unique(groups)
+    rows_of = {t: np.flatnonzero(groups == t) for t in tiles}
+    iv, ia = names.index(lib.VEGETATION), names.index(lib.ASPHALT)
+    trees, parks = [], []
+    for _ in range(BOOTSTRAP_DRAWS):
+        idx = np.concatenate([rows_of[t] for t in rng.choice(tiles, len(tiles))])
+        c = LinearRegression().fit(x[idx], y[idx]).coef_
+        trees.append(c[iv] - c[ia])
+        parks.append(c[iv])
+    pct = lambda v: [float(np.percentile(v, 5)), float(np.percentile(v, 95))]  # noqa: E731
+    return {"coefficients": coef, "intercept": float(model.intercept_), "blocks": int(len(feats)),
+            "footprint_fwhm_m": FOOTPRINT_FWHM_M,
+            "bootstrap": {"draws": BOOTSTRAP_DRAWS, "tile_m": 1000, "tiles": int(len(tiles)),
+                          "trees_delta_p5_p95": pct(trees), "parks_delta_p5_p95": pct(parks)},
+            "scores": {n: {str(t): {"r2": round(r, 4), "mae_c": round(m, 4)}
+                           for t, (r, m) in s.items()} for n, s in scores.items()}}
+
+
+def reference_library() -> tuple[pd.DataFrame, int]:
+    """The confirmed library spectra in docs/spectral_library (with the EnMAP scene they came
+    from, data/enmap_30m.nc), for a city without a library of its own."""
+    from shadela.config import ANALYSIS_ROOT, REPO_ROOT
+
+    refl = xr.load_dataarray(ANALYSIS_ROOT / "data" / "enmap_30m.nc", engine="scipy")
+    return confirmed_library(refl, REPO_ROOT / "docs" / "spectral_library")
+
+
+def city_endmembers(cfg: Config, refl: xr.DataArray,
+                    library_dir: Path) -> tuple[pd.DataFrame, int, bool]:
+    """The library a city's EnMAP model uses: its own confirmed one (`enmap_library: true`) or
+    the reference library, interpolated to the scene's wavelengths.
+    Returns (endmembers, pixels, local)."""
+    local = cfg.raw.get("enmap_library") is True
+    if local:
+        endmembers, n_pixels = confirmed_library(refl, library_dir)
+    else:
+        ref, n_pixels = reference_library()
+        wl = refl.wavelength.values.astype(float)
+        endmembers = pd.DataFrame(
+            {c: np.interp(wl, ref.index.to_numpy(float), ref[c].to_numpy())
+             for c in ref.columns}, index=wl)
+    return endmembers, n_pixels, local
+
+
+def heat_model_cv(cfg: Config, refl: xr.DataArray, endmembers: pd.DataFrame,
+                  train: pd.DataFrame, tile_m: int = 1000) -> tuple[np.ndarray, np.ndarray]:
+    """Observed and held-out predicted block temperature for heat model v2 (spatial CV on
+    `tile_m` tiles), on the same blocks fit_heat_model scores; for the model-fit figure."""
+    from sklearn.linear_model import LinearRegression
+    from sklearn.model_selection import GroupKFold
+
+    from shadela.model import FEATURES, spatial_groups
+
+    train = train.reset_index(drop=True)
+    v2 = model_features(refl, endmembers, train, cfg.block_size)
+    v1 = block_fractions(refl, endmembers, train, cfg.block_size).add_prefix("v1 ")
+    feats = pd.concat([train, v2, v1], axis=1)
+    classes = [n for n in endmembers.columns if n != lib.SAND]
+    cols = [f"enmap: {n}" for n in classes] + BUILDING_FEATURES + DEPTHS
+    every = cols + [f"v1 {COLUMNS[n][0]}" for n in classes] + FEATURES + ["lst_c"]
+    feats = feats[feats[every].notna().all(axis=1)].reset_index(drop=True)
+    x, y = feats[cols].to_numpy(), feats.lst_c.to_numpy()
+    pred = np.empty_like(y)
+    groups = spatial_groups(feats, tile_m)
+    for tr, te in GroupKFold(n_splits=cfg["cv_folds"]).split(x, y, groups):
+        pred[te] = LinearRegression().fit(x[tr], y[tr]).predict(x[te])
+    return y, pred
+
+
+def app_materials(cfg: Config, refl: xr.DataArray, display: pd.DataFrame, train: pd.DataFrame,
+                  library_dir: Path) -> tuple[pd.DataFrame, dict, dict]:
+    """EnMAP block fractions for the display blocks, the `enmap` object of district.json and the
+    full model record (fit_heat_model).
+
+    `enmap_library: true` uses the city's own confirmed library; `enmap_library: borrowed`
+    borrows the reference library, interpolated to the scene's wavelengths: not checked by eye
+    in that city.
+    """
+    endmembers, n_pixels, local = city_endmembers(cfg, refl, library_dir)
+    fractions = block_fractions(refl, endmembers, display, cfg.block_size)
+    model = fit_heat_model(cfg, refl, endmembers, train)
+    coef, sc = model["coefficients"], model["scores"]
+    albedo = {name: broadband_albedo(endmembers[name]) for name in endmembers.columns}
+    cr, cp = cfg["cool_roof"], cfg["cool_pavement"]
+    per_albedo = cr["dts_per_albedo"]
+    scene = refl.attrs.get("scene") or enmap.scene_ids()[0]
+    trees = coef[lib.VEGETATION] - coef[lib.ASPHALT]
+    parks = coef[lib.VEGETATION]  # Sand is the model's reference.
+    warnings = []
+    if trees >= 0:  # Sign checks, as interventions.plausibility_warnings: no cooling then.
+        warnings.append("Vegetation is not cooler than asphalt: street-tree effect set to 0.")
+        trees = 0.0
+    if parks >= 0:
+        warnings.append("Vegetation is not cooler than sand: pocket-park effect set to 0.")
+        parks = 0.0
+
+    def bounds(central: float, p5_p95: list[float]) -> tuple[float, float]:
+        """(weak, strong) of a cooling effect: never above 0, and 0 when the effect is off."""
+        if central == 0.0:
+            return 0.0, 0.0
+        lo, hi = sorted(min(v, 0.0) for v in p5_p95)
+        return hi, lo
+
+    boot = model["bootstrap"]
+    trees_weak, trees_strong = bounds(trees, boot["trees_delta_p5_p95"])
+    parks_weak, parks_strong = bounds(parks, boot["parks_delta_p5_p95"])
+    dts_weak, dts_strong = cr.get("dts_per_albedo_range", DTS_RANGE_DEFAULT)
+    info = {
+        "available": 1,
+        "sceneId": scene,
+        "acquired": enmap.acquisition_date(scene),
+        "libraryPixels": n_pixels,
+        "libraryLocal": int(local),
+        "library": (f"{n_pixels} library pixels, each confirmed by eye (19 Nov 2026)" if local
+                    else f"a borrowed library ({n_pixels} pixels checked by eye elsewhere), "
+                         "not yet checked in this city"),
+        # Held-out 1 km tiles, same blocks for all three models (fit_heat_model).
+        "modelVersion": 2,
+        "footprintFwhmM": FOOTPRINT_FWHM_M,
+        "modelBlocks": model["blocks"],
+        "r2Sentinel2": sc["sentinel2"]["1000"]["r2"],
+        "maeSentinel2": sc["sentinel2"]["1000"]["mae_c"],
+        "r2EnmapV1": sc["v1"]["1000"]["r2"], "maeEnmapV1": sc["v1"]["1000"]["mae_c"],
+        "r2Enmap": sc["v2"]["1000"]["r2"], "maeEnmap": sc["v2"]["1000"]["mae_c"],
+        "r2Enmap2km": sc["v2"]["2000"]["r2"], "r2Enmap3km": sc["v2"]["3000"]["r2"],
+        "warnings": warnings,
+        # Broadband albedo measured from each library spectrum.
+        "albedoPaleRoof": albedo[lib.PALE_ROOF],
+        "albedoDustyRoof": albedo[lib.DUSTY_ROOF],
+        "albedoAsphalt": albedo[lib.ASPHALT],
+        "albedoSand": albedo[lib.SAND],
+        # Surface temperature change per unit block area treated.
+        "coolRoofPaleDeltaC": per_albedo * (cr["albedo_after"] - albedo[lib.PALE_ROOF]),
+        "coolRoofDustyDeltaC": per_albedo * (cr["albedo_after"] - albedo[lib.DUSTY_ROOF]),
+        "coolPavementDeltaC": per_albedo * (cp["albedo_after"] - albedo[lib.ASPHALT]),
+        "treesDeltaC": trees,
+        "pocketParkDeltaC": parks,
+        # Weak and strong ends of each effect (DTS_RANGE_DEFAULT and the spatial bootstrap).
+        "dtsPerAlbedoWeak": dts_weak, "dtsPerAlbedoStrong": dts_strong,
+        "coolRoofPaleDeltaCWeak": dts_weak * (cr["albedo_after"] - albedo[lib.PALE_ROOF]),
+        "coolRoofPaleDeltaCStrong": dts_strong * (cr["albedo_after"] - albedo[lib.PALE_ROOF]),
+        "coolRoofDustyDeltaCWeak": dts_weak * (cr["albedo_after"] - albedo[lib.DUSTY_ROOF]),
+        "coolRoofDustyDeltaCStrong": dts_strong * (cr["albedo_after"] - albedo[lib.DUSTY_ROOF]),
+        "coolPavementDeltaCWeak": dts_weak * (cp["albedo_after"] - albedo[lib.ASPHALT]),
+        "coolPavementDeltaCStrong": dts_strong * (cp["albedo_after"] - albedo[lib.ASPHALT]),
+        "treesDeltaCWeak": trees_weak, "treesDeltaCStrong": trees_strong,
+        "pocketParkDeltaCWeak": parks_weak, "pocketParkDeltaCStrong": parks_strong,
+        # Fitted coefficients vs sand (deg C per unit block fraction), shown in the app.
+        "coefPaleRoof": coef[lib.PALE_ROOF],
+        "coefDustyRoof": coef[lib.DUSTY_ROOF],
+        "coefAsphalt": coef[lib.ASPHALT],
+        "coefVegetation": coef[lib.VEGETATION],
+        "coefShade": coef[SHADE],
+        "coefDepth1730": coef["depth_1730"],
+        "coefDepth2310": coef["depth_2310"],
+        "coefDepth2340": coef["depth_2340"],
+        "attribution": enmap.attribution(scene),
+    }
+    return fractions, info, model
+
+
+def treatable_areas(blocks: pd.DataFrame) -> pd.DataFrame:
+    """Block-area shares the measures can treat, with the EnMAP model.
+
+    Footprints say WHERE the roofs are, EnMAP says WHAT they are made of: spectrally, pale
+    paving and dusty ground look like roofs (EnMAP's roof fractions follow the footprints only
+    loosely), so cool roofs coat the footprint area, split into pale and dusty roof in EnMAP's
+    proportions (half and half where EnMAP sees neither). Asphalt and sand are capped at the
+    ground (non-footprint) share of the block.
+    """
+    pale, dusty = blocks.enmap_pale_roof, blocks.enmap_dusty_roof
+    both = pale + dusty
+    pale_share = (pale / both.where(both > 0)).fillna(0.5)
+    ground = (1 - blocks.roof_frac).clip(lower=0)
+    return pd.DataFrame({
+        "roof_pale": blocks.roof_frac * pale_share,
+        "roof_dusty": blocks.roof_frac * (1 - pale_share),
+        "asphalt": np.minimum(blocks.enmap_asphalt, ground),
+        "sand": np.minimum(blocks.enmap_sand, ground),
+    }, index=blocks.index)
+
+
+def measure_deltas(cfg: Config, blocks: pd.DataFrame, info: dict) -> pd.DataFrame:
+    """Delta LST per block for each measure at full adoption, on its own, with the EnMAP model.
+
+    The app's InterventionModel (EnMAP source) does the same arithmetic; keep the two in sync.
+    """
+    caps = cfg["interventions"]
+    area = treatable_areas(blocks)
+    return pd.DataFrame({
+        "cool_roofs": info["coolRoofDustyDeltaC"] * area.roof_dusty
+        + info["coolRoofPaleDeltaC"] * area.roof_pale,
+        "street_trees": info["treesDeltaC"] * caps["tree_max_share_of_dark_ground"] * area.asphalt,
+        "cool_pavements": info["coolPavementDeltaC"] * area.asphalt,
+        "pocket_parks": info["pocketParkDeltaC"] * caps["park_max_share_of_sand"] * area.sand,
+    }, index=blocks.index)
+
+
+def plan_figures(cfg: Config, display: pd.DataFrame, info: dict, reference_c: float) -> dict:
+    """The app's headline figures with the EnMAP model: one measure in every block, and the
+    targeted plan on the riskiest third of blocks (ranked by today's heat exposure, ties by
+    temperature, as interventions.targeted_plan_delta).
+
+    With EnMAP the targeted plan is cool roofs + street trees + cool pavements, not the PoC's cool
+    roofs + pocket parks: EnMAP sees asphalt (34 %), not sand, as the large open hot surface, so
+    both street measures go on the asphalt; pocket parks would have little sand to work with.
+    Cool pavements cover the asphalt the trees leave, as in the app (MeasureDeltaWith).
+    """
+    from shadela.population import heat_exposure
+
+    d = display.dropna(subset=["lst_c"])
+    people = d.population.clip(lower=0)
+    base = heat_exposure(d.lst_c, people, reference_c)
+    deltas = measure_deltas(cfg, d, info)
+    everywhere = {name: float(100 * (heat_exposure(d.lst_c + deltas[name], people,
+                                                    reference_c).sum() - base.sum()) / base.sum())
+                  for name in deltas}
+    ranked = pd.DataFrame({"exposure": base, "lst": d.lst_c}).sort_values(
+        ["exposure", "lst"], ascending=False, kind="stable")
+    chosen = ranked.index[: len(d) // 3]
+    # `targeted_plan_parks: true`: pocket parks join the plan, on the sand, where open
+    # desert inside the district is a large hot surface the street measures do not reach.
+    parks = bool(cfg.raw.get("targeted_plan_parks", False))
+    planted = cfg["interventions"]["tree_max_share_of_dark_ground"] * treatable_areas(d).asphalt
+
+    def targeted(effects: dict) -> pd.Series:
+        """Per-block delta of the targeted plan with these per-unit effects."""
+        dl = measure_deltas(cfg, d, effects)
+        block = dl.cool_roofs + dl.street_trees + effects["coolPavementDeltaC"] * (
+            treatable_areas(d).asphalt - planted)
+        if parks:
+            block = block + dl.pocket_parks
+        plan = pd.Series(0.0, index=d.index)
+        plan[chosen] = block[chosen]
+        return plan
+
+    def pct(plan: pd.Series) -> float:
+        return float(100 * (heat_exposure(d.lst_c + plan, people, reference_c).sum()
+                            - base.sum()) / base.sum())
+
+    plan = targeted(info)
+    after = heat_exposure(d.lst_c + plan, people, reference_c)
+    keys = ["coolRoofPaleDeltaC", "coolRoofDustyDeltaC", "coolPavementDeltaC", "treesDeltaC",
+            "pocketParkDeltaC"]
+    ends = {end: pct(targeted({**info, **{k: info[k + end] for k in keys}}))
+            for end in ("Weak", "Strong") if all(k + end in info for k in keys)}
+    return {
+        "exposureBefore": float(base.sum()),
+        "pctCoolRoofs": everywhere["cool_roofs"],
+        "pctStreetTrees": everywhere["street_trees"],
+        "pctCoolPavements": everywhere["cool_pavements"],
+        "pctPocketParks": everywhere["pocket_parks"],
+        "targetedMeasures": "cool roofs + street trees + cool pavements"
+                            + (" + pocket parks" if parks else ""),
+        "targetedParks": int(parks),
+        "targetedBlocks": len(chosen),
+        "targetedExposureAfter": float(after.sum()),
+        "targetedPct": float(100 * (after.sum() - base.sum()) / base.sum()),
+        # Range: every effect at its weak end / at its strong end (app_materials).
+        **({"targetedPctWeak": ends["Weak"], "targetedPctStrong": ends["Strong"]} if ends else {}),
+        "targetedResidentsCooled": float(people[plan < -0.01].sum()),
+    }
